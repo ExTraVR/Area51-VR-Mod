@@ -1,0 +1,18 @@
+{
+  "version": 3,
+  "cmakeMinimumRequired": { "major": 3, "minor": 21, "patch": 0 },
+  "configurePresets": [
+    {
+      "name": "x86",
+      "displayName": "Visual Studio 2022 - 32-bit (Win32)",
+      "generator": "Visual Studio 17 2022",
+      "architecture": "Win32",
+      "binaryDir": "${sourceDir}/build"
+    }
+  ],
+  "buildPresets": [
+    { "name": "release", "configurePreset": "x86", "configuration": "Release" },
+    { "name": "debug",   "configurePreset": "x86", "configuration": "Debug" },
+    { "name": "deploy",  "configurePreset": "x86", "configuration": "Release", "targets": [ "deploy" ] }
+  ]
+}

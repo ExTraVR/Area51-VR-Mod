@@ -1,0 +1,53 @@
+# Make the repository in this folder (A51-VR-Mod), not in the project folder above it: that one
+# holds the installed game and the game's source code.
+#
+# Everything is ignored unless it is listed here, so game files, backups, builds and notes that
+# land in this folder can't be published by accident. To publish something new, add a line.
+/*
+
+!/.gitignore
+!/README.md
+!/LICENSE*
+!/CMakeLists.txt
+!/CMakePresets.json
+!/package_release.ps1
+!/cmake/
+!/config/
+!/package/
+!/src/
+!/tests/
+!/tools/
+
+# Left out on purpose:
+#   build/ Release_Package/ Releases/ .vs/ out/ and the release zip   made by the build
+#                                                (attach the zip to a GitHub Release instead)
+#   sounds/                                      audio from the game
+#   Skyboxes/                                    working images
+#   PERFECT GLOVES/ "Area 51 PCVR Mod/"          backups
+#   handoff.md HANDOFF*.md CLAUDE.md A51.lnk     private notes and paths
+
+# Never, not even inside the folders above: game data, media, binaries, build output, logs.
+*.000
+*.[Dd][Ff][Ss]
+*.dfh
+*.bik
+*.wav
+*.mp3
+*.mp4
+*.mov
+*.xbmp
+*.dds
+*.psd
+*.exe
+*.dll
+*.lib
+*.obj
+*.pdb
+*.exp
+*.ilk
+*.zip
+*.log
+*.dmp
+*.user
+*.bak*
+.vs/
