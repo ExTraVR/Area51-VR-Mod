@@ -17,6 +17,9 @@ struct Config
 {
     bool  enableXR          = true;   // start OpenXR and submit frames
     bool  enableStereo      = true;   // alternate-frame stereo (false = mono to both eyes)
+    bool  steamVRFinishEyes = true;   // SteamVR only: hand over finished eye pictures
+    bool  steamVRHeadsetIPD = true;   // SteamVR only: use the lens spacing reported by OpenXR
+    bool  eyeCheck          = false;   // SteamVR only: save both eyes' pictures after films and loads
     bool  gpuCapture        = true;   // copy full-size DXVK eyes and HUD directly on the headset GPU
     float worldScale        = 1.0f;   // head/eye movement multiplier
     float ipdMM             = 63.0f;  // eye separation in mm (0 = use the headset's measurement)

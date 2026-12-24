@@ -16,6 +16,7 @@ namespace vr::enemy_stereo {
 namespace {
 constexpr uintptr_t kBase=0x400000, kPose=0x4F6A06, kSkin=0x4F6BE8, kCloak=0x4F6C85;
 constexpr uintptr_t kRagdoll=0x540141, kCorpseReturn=0x452EC0;
+constexpr uintptr_t kPropPose=0x4C5E29, kProp=0x4C5E4A;
 constexpr uintptr_t kPip=0x7B3344;
 constexpr unsigned kMaxActors=64, kMaxBones=256;
 
@@ -93,6 +94,33 @@ bool RagdollLayout(const unsigned char* image)
         same(0x57A688,"\x89\x4A\x08\xC1\xE1\x06");
 }
 
+// Crispy, Ramirez, Cole and McCan in the elevator film (UNDRGRND). They are
+// SkinPropSurf objects, not actors, so actor::OnRender never sees them.
+constexpr uint64_t kRiders[]={0x82D6079D82AAA401ull,0x82D6079D82AC8801ull,
+                              0x82D60B9D82AFC401ull,0x82D60B9D82B0EC01ull};
+bool PropLayout(const unsigned char* image)
+{
+    if (!image) return false;
+    auto same=[image](unsigned va,const auto& bytes) {
+        return !std::memcmp(image+(va-kBase),bytes,sizeof(bytes)-1);
+    };
+    // Retail skin_prop_surface::OnRender. EBX = object, skin at +80, anim
+    // player at +B0. At 0x4C5E29 EDI = matrices and esp+18h = bone count,
+    // which the floor colour overwrites before SkinInst::Render at 0x4C5E4A.
+    return same(0x4C5DD9,"\x8D\xB3\x80\x00\x00\x00") &&
+        same(0x4C5E02,"\x8B\x43\x70\x89\x44\x24\x10\x8D\xBB\xB0\x00\x00\x00\x8B\xC7"
+                      "\xE8\x5A\xE3\x0A\x00\x89\x44\x24\x18\x6A\x01\x8B\xC7\xE8\x7D\xE4\x0A\x00"
+                      "\x8B\xF8\x85\xFF\x74\x26\x8D\x44\x24\x18\x8B\xCB\xE8\xEC\xF9\xFF\xFF"
+                      "\x8B\x4C\x24\x10\x80\xE1\x3F\xF6\xD9\x56\x8B\x74\x24\x18\x55"
+                      "\x1B\xC9\x83\xE1\x40\x51\x57\xE8\x91\x89\x05\x00");
+}
+bool PropsVerified()
+{
+    const auto image=reinterpret_cast<const unsigned char*>(GetModuleHandleW(nullptr));
+    __try { return uintptr_t(image)==kBase && PropLayout(image); }
+    __except(EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+
 // Optional diagnostics only. A mismatch must never disable pose pairing.
 bool DeathLayout(const unsigned char* image)
 {
@@ -160,8 +188,8 @@ bool Hostile(uintptr_t player,uintptr_t actor)
 // PUSHFD / PUSHAD image, followed by the original outgoing stack arguments.
 struct Registers { uintptr_t edi,esi,ebp,esp,ebx,edx,ecx,eax,flags; };
 static_assert(sizeof(Registers)==36 && sizeof(uintptr_t)==4);
-enum Stage : unsigned { Pose, Skin, Cloak, Ragdoll };
-enum Kind : unsigned { Enemy, NonHostile, Dying, Fallen, KindCount };
+enum Stage : unsigned { Pose, Skin, Cloak, Ragdoll, PropPose, Prop };
+enum Kind : unsigned { Enemy, NonHostile, Dying, Fallen, Rider, KindCount };
 enum DeathSide : unsigned { NoClip, FriendlyClip, EnemyClip, OtherClip, SideCount };
 struct DeathSample { DeathSide side; unsigned type; int frames; float frame; };
 struct DeathCounts { unsigned left,replayed,unconfirmed; };
@@ -192,11 +220,13 @@ struct Counters { unsigned first,second,miss,ignored,full,fault,invalidBody,repl
 Pair pair;
 Packet packets[kMaxActors];
 Counters stats{};
+unsigned ridersPaired=0; // one bit for each of kRiders
 bool watchDeaths=false;
 DeathCounts deaths[SideCount]{};
 unsigned deathReadFaults=0,invalidFrames=0;
 DWORD renderThread=0;
 void *poseNext=nullptr,*skinNext=nullptr,*cloakNext=nullptr,*ragdollNext=nullptr;
+void *propPoseNext=nullptr,*propNext=nullptr;
 
 void Begin(int eye,unsigned frame,long long display,uintptr_t player)
 {
@@ -228,7 +258,7 @@ Packet* Submit(const Key& key,const uintptr_t* args,uintptr_t ambient)
         p.consumed=true;
         ++stats.second;
         if (++stats.replays[key.kind]==1) {
-            constexpr const char* names[]={"enemy","non-hostile NPC","NPC flagged dead","NPC ragdoll"};
+            constexpr const char* names[]={"enemy","non-hostile NPC","NPC flagged dead","NPC ragdoll","elevator team member"};
             VR_LOG_INFO("NPC stereo: replayed the first matching %s in the right eye.",names[key.kind]);
         }
         return &p;
@@ -289,7 +319,7 @@ DeathSample ReadDeath(const Key& key)
 
 void ObserveDeath(const Key& key,Packet* packet)
 {
-    if (!watchDeaths || key.stage==Ragdoll || (!packet && pair.eye==0)) return;
+    if (!watchDeaths || key.stage>=Ragdoll || (!packet && pair.eye==0)) return;
     const auto sample=ReadDeath(key);
     if (pair.eye==0) packet->death=sample; // also clear the previous pair's tag
     if (sample.side==NoClip) return;
@@ -329,6 +359,11 @@ void Select(Registers& r,uintptr_t* stack,Stage stage,bool pip,EnemyFn enemy)
         if (r.eax && count && count<=kMaxBones) pair.pending={r.ebx,r.eax,count};
         return;
     }
+    if (stage==PropPose) {
+        const unsigned count=stack[6]; // esp+18h
+        if (r.edi && count && count<=kMaxBones) pair.pending={r.ebx,r.edi,count};
+        return;
+    }
     const bool cloak=stage==Cloak;
     uintptr_t* args=stack+(cloak ? 1 : 0);
     const uintptr_t skin=cloak ? stack[0] : r.esi;
@@ -351,7 +386,14 @@ void Select(Registers& r,uintptr_t* stack,Stage stage,bool pip,EnemyFn enemy)
     const unsigned attrs=dash::Field<unsigned>(actor,4);
     if (!id || (attrs&0x200)) { ++stats.ignored; return; }
     Kind kind;
-    if (body) {
+    if (stage==Prop) {
+        // Only the team. The crowds are props as well and would fill the pair.
+        unsigned n=0;
+        while (n<4 && kRiders[n]!=id) ++n;
+        if (n==4 || skin!=actor+0x80) return;
+        kind=Rider;
+        if (pair.eye==1) ridersPaired|=1u<<n;
+    } else if (body) {
         if (!(dash::Field<unsigned>(r.edi,0)&0x10) || id==dash::Field<uint64_t>(pair.player,0xD0)) {
             ++stats.ignored;
             return;
@@ -454,6 +496,50 @@ __declspec(naked) void AtRagdoll()
     }
 }
 
+__declspec(naked) void AtPropPose()
+{
+    __asm {
+        pushfd
+        pushad
+        mov edx,4
+        call Bridge
+        popad
+        popfd
+        jmp dword ptr [propPoseNext]
+    }
+}
+__declspec(naked) void AtProp()
+{
+    __asm {
+        pushfd
+        pushad
+        mov edx,5
+        call Bridge
+        popad
+        popfd
+        jmp dword ptr [propNext]
+    }
+}
+
+void InstallProps(bool verified)
+{
+    auto* pose=reinterpret_cast<void*>(kPropPose);
+    auto* skin=reinterpret_cast<void*>(kProp);
+    if (!verified) {
+        VR_LOG_WARN("NPC stereo: animated prop renderer did not match. The elevator team keeps ordinary AER.");
+        return;
+    }
+    const bool first=MH_CreateHook(pose,&AtPropPose,&propPoseNext)==MH_OK;
+    const bool second=first && MH_CreateHook(skin,&AtProp,&propNext)==MH_OK;
+    if (second && MH_EnableHook(pose)==MH_OK && MH_EnableHook(skin)==MH_OK) {
+        VR_LOG_INFO("NPC stereo: pairing the four team members in the elevator film.");
+        return;
+    }
+    if (second) MH_RemoveHook(skin);
+    if (first) MH_RemoveHook(pose);
+    VR_LOG_WARN("NPC stereo: could not hook animated props. The elevator team keeps ordinary AER.");
+}
+
 // Failure here leaves the independently verified actor hooks available.
 void InstallRagdoll(bool verified)
 {
@@ -491,6 +577,7 @@ void Install()
         if (h.site==kCloak) {
             VR_LOG_INFO("NPC stereo: verified ordinary and cloaked skins for enemies, allies and dying NPCs.");
             InstallRagdoll(ragdolls);
+            InstallProps(PropsVerified());
             watchDeaths=DeathVerified();
             if (watchDeaths)
                 VR_LOG_INFO("NPC death animation: tracking friendly and enemy clips separately. Instant ragdolls are excluded.");
@@ -512,10 +599,10 @@ void Reset() { pair={}; }
 void LogStats()
 {
     if (renderThread)
-        VR_LOG_INFO("NPC stereo totals: %u left, %u right replays (%u enemies, %u non-hostile, %u flagged dead, %u ragdolls), "
+        VR_LOG_INFO("NPC stereo totals: %u left, %u right replays (%u enemies, %u non-hostile, %u flagged dead, %u ragdolls, %u elevator team, members %X), "
                     "%u unmatched right, %u skipped, %u invalid ragdoll calls, %u over limit, %u read failures.",
                     stats.first,stats.second,stats.replays[Enemy],stats.replays[NonHostile],
-                    stats.replays[Dying],stats.replays[Fallen],stats.miss,stats.ignored,stats.invalidBody,stats.full,stats.fault);
+                    stats.replays[Dying],stats.replays[Fallen],stats.replays[Rider],ridersPaired,stats.miss,stats.ignored,stats.invalidBody,stats.full,stats.fault);
     if (renderThread && watchDeaths)
         VR_LOG_INFO("NPC death animation totals (included above): friendly %u left, %u right replays, %u unconfirmed right | "
                     "enemy %u left, %u right replays, %u unconfirmed right | neutral/unassigned %u left, %u right replays, "

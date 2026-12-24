@@ -30,7 +30,45 @@ try {
         }
     }
     $samples | Set-Content -LiteralPath '.\build\world-campaign.txt' -Encoding Ascii
-    & .\build\world_test.exe .\build\world-campaign.txt
+    # Read the actual PC grating origins. Group by height independently
+    # of the mod's position test, including the slightly lower side tiles.
+    $base=Join-Path $camp 'UNDRGRND\LEVEL'
+    $dfs=[IO.File]::ReadAllBytes("$base.DFS")
+    $strings=[BitConverter]::ToInt32($dfs,44)
+    $table=[BitConverter]::ToInt32($dfs,36)
+    $surface=$null
+    for ($i=0;$i -lt [BitConverter]::ToInt32($dfs,20);++$i) {
+        $entry=$table+24*$i
+        $ext=$strings+[BitConverter]::ToInt32($dfs,$entry+12)
+        if ([Text.Encoding]::ASCII.GetString($dfs,$ext,12) -ne '.PLAYSURFACE') {continue}
+        $stream=[IO.File]::OpenRead("$base.000")
+        try {
+            $stream.Position=[BitConverter]::ToInt32($dfs,$entry+16)
+            $surface=[byte[]]::new([BitConverter]::ToInt32($dfs,$entry+20))
+            if ($stream.Read($surface,0,$surface.Length) -ne $surface.Length) {throw 'Truncated playsurface'}
+        } finally { $stream.Dispose() }
+        break
+    }
+    if (!$surface) {throw 'UNDRGRND.PLAYSURFACE missing'}
+    $names=28+1021*8+24*[BitConverter]::ToInt32($surface,20)
+    $zones=$names+128*[BitConverter]::ToInt32($surface,12)
+    $tiles=foreach ($zone in 3,4,5) {
+        $start=[BitConverter]::ToInt32($surface,$zones+28*$zone+4)
+        $count=[BitConverter]::ToInt32($surface,$zones+28*$zone+8)
+        for ($i=0;$i -lt $count;++$i) {
+            $at=$start+128*$i
+            $name=$names+128*[BitConverter]::ToUInt16($surface,$at+122)
+            if ([Text.Encoding]::ASCII.GetString($surface,$name,128) -notmatch '^Elev_Elevator_Floor') {continue}
+            $x=[BitConverter]::ToSingle($surface,$at+48)
+            $y=[BitConverter]::ToSingle($surface,$at+52)
+            $z=[BitConverter]::ToSingle($surface,$at+56)
+            $deck=2*($zone-3)+1
+            if ($y -lt @(0,-10000,-25000)[$zone-3]) {++$deck}
+            "$deck $x $y $z"
+        }
+    }
+    $tiles | Set-Content -LiteralPath '.\build\world-catwalks.txt' -Encoding Ascii
+    & .\build\world_test.exe .\build\world-campaign.txt .\build\world-catwalks.txt
     if ($LASTEXITCODE) { throw 'World test failed' }
 }
 finally { Pop-Location }

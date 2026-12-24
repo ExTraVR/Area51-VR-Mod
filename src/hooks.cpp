@@ -36,6 +36,7 @@
 #include "body.hpp"
 #include "hazmat.hpp"
 #include "physics.hpp"
+#include "pair_time.hpp"
 #include "gamestate.hpp"
 #include "script_skip.hpp"
 #include "grenade.hpp"
@@ -45,6 +46,8 @@
 #include "sight.hpp"
 #include "stereo.hpp"
 #include "xr_session.hpp"
+#include "eye_check.hpp"
+#include "catwalk.hpp"
 
 #include <windows.h>
 #include <d3d9.h>
@@ -241,29 +244,28 @@ int __cdecl ImpactActive() { return impact::window.Active(GetTickCount()); }
 // 1 ms minimum and its remaining time is added to the next left-eye frame.
 // [esp+14h] at 0x402EEB is this frame's seconds, already MAX(t, 0.001).
 extern int g_eye;
-float g_carriedSeconds = 0.0f;
-unsigned long g_pairSteps = 0;
+// v0.9.10: also on during the elevator film over SteamVR (kLockFilm), whatever the setting.
+// There the right eye keeps the left eye's camera and character poses while the lift, the
+// guns and the crowd moved on: the lift was about 4 cm lower under its riders in one eye.
+constexpr unsigned char kLockSetting = 1, kLockFilm = 2;
+extern unsigned char g_lockWorldOn;
+pair_time::Clock g_pairClock;
+unsigned long g_pairSteps = 0, g_filmSteps = 0;
 void __cdecl PairTimeStep(float* seconds)
 {
-    constexpr float kMinStep = 0.001f, kMaxCarry = 0.1f;
-    const float t = *seconds;
-    if (!GetConfig().lockWorld || !stereo::IsActive() || !(t > 0.0f) || t > 1.0f)
+    if (!stereo::IsActive())
     {
-        g_carriedSeconds = 0.0f;
+        g_pairClock = {};
         return;
     }
-    if (g_eye == 1)
-    {
-        g_carriedSeconds = (std::min)(kMaxCarry, g_carriedSeconds + (t > kMinStep ? t - kMinStep : 0.0f));
-        *seconds = (std::min)(t, kMinStep);
-        if (++g_pairSteps == 1)
-            VR_LOG_INFO("Stereo: game time now advances once per eye pair (LockWorldBetweenEyes=1).");
-    }
-    else
-    {
-        *seconds = t + g_carriedSeconds;
-        g_carriedSeconds = 0.0f;
-    }
+    const bool film = (g_lockWorldOn & kLockFilm) != 0;
+    *seconds = g_pairClock.Step(*seconds, g_eye == 1, film ? pair_time::kFilmStep : pair_time::kGameStep);
+    if (g_eye != 1)
+        return;
+    if (film)
+        ++g_filmSteps;
+    else if (++g_pairSteps == 1)
+        VR_LOG_INFO("Stereo: game time now advances once per eye pair (LockWorldBetweenEyes=1).");
 }
 
 // v0.1.48 (user, Dec 19: dual shotguns and gloves misaligned since v0.1.39,
@@ -342,7 +344,7 @@ void InstallMutantImpact()
         VR_LOG_WARN("Mutant melee: could not install the hit cue. Slow motion disabled.");
         return;
     }
-    g_lockWorldOn = GetConfig().lockWorld ? 1 : 0;
+    g_lockWorldOn = GetConfig().lockWorld ? kLockSetting : 0;
     auto* step=const_cast<BYTE*>(image+impact::kStepOffset);
     g_impactReady=timeStep && MH_CreateHook(step,&ImpactTimeStep,&g_gameTimeStep)==MH_OK &&
                   MH_EnableHook(step)==MH_OK;
@@ -444,6 +446,8 @@ HRESULT DrawIndexedRaw(IDirect3DDevice9* device, D3DPRIMITIVETYPE type, INT base
                        UINT startIndex, UINT primitiveCount);
 
 const char* g_scriptReturn=nullptr;
+bool g_elevatorFilm = false;
+catwalk::Filter g_catwalk, g_deck;
 DWORD g_scriptTimeout=5000;
 DWORD g_skipProbeAt = 0;
 
@@ -608,6 +612,52 @@ void HandleMovieSkip(xr::ControllerInput& in, bool polled)
         else
             VR_LOG_INFO("Cutscene: name \"%s\", %d action marker(s), %.1f s long%s.", cinemaName[0] ? cinemaName : "",
                         markers, seconds, locked ? " - in NoSkipCutscenes: plays as the game made it, no skip" : "");
+    }
+    // After a skip or the last marker the cinema stops playing, but its scene is
+    // drawn for another second. Stay on until that picture is gone.
+    const bool elevator = xr::IsSteamVR() && (kind>=3 ? _stricmp(cinemaName,"SEQ_BLUSL0_ELEVATOR")==0
+                                                      : g_elevatorFilm && stereo::CinemaActive());
+    if (elevator != g_elevatorFilm)
+    {
+        if (elevator)
+            VR_LOG_INFO("Elevator: all six walkways drawn, solid floors on 3-6.");
+        else {
+            VR_LOG_INFO("Elevator: lower floors %s (%u levels, %u left / %u right, %u needed depth writes), "
+                        "chain-link panels %s (%u levels, %u left / %u right, %u needed depth writes).",
+                        g_deck.Status(), g_deck.levels, g_deck.draws[0], g_deck.draws[1], g_deck.noDepthWrites,
+                        g_catwalk.Status(), g_catwalk.levels, g_catwalk.draws[0], g_catwalk.draws[1], g_catwalk.noDepthWrites);
+            for (unsigned i=2;i<=6;++i) {
+                const auto& v=g_deck.visibility[i];
+                VR_LOG_INFO("Elevator: walkway %u grating draws, %u left / %u right in %u pairs, "
+                            "%u one-eye pairs, %u single-pair gaps.",
+                            i,g_deck.byDeck[i][0],g_deck.byDeck[i][1],v.pairs,v.oneEye,v.gaps);
+            }
+            g_deck.pixels.Poll();
+            for (unsigned i=3;i<=6;++i) {
+                auto& l=g_deck.pixels.track[i][0]; auto& r=g_deck.pixels.track[i][1];
+                g_deck.pixels.Finish(l); g_deck.pixels.Finish(r);
+                VR_LOG_INFO("Elevator: walkway %u visible floor, most %lu left / %lu right pixels in %u / %u frames, "
+                            "sudden changes %u / %u (first at frame %u / %u of %u), %u samples missed.",
+                            i,l.most,r.most,l.frames,r.frames,l.jumps,r.jumps,l.firstJump,r.firstJump,g_deck.frame,g_deck.pixels.missed);
+            }
+            for (unsigned i=1;i<=7;++i) {
+                const auto& p=i<7 ? g_deck.passes[i] : g_catwalk.passes[2];
+                VR_LOG_INFO("Elevator: %s %u passes: %u solid, %u blended (last %lu/%lu), %u without cutout, %u depth only, "
+                            "%u game shader(s) used %u/%u/%u/%u/%u/%u, %u other.",
+                            i<7 ? "walkway" : "cage doors on", i<7 ? i : 2u, p.solid, p.blended, p.source, p.destination,
+                            p.noTest, p.noColour, p.Shaders(), p.uses[0],p.uses[1],p.uses[2],p.uses[3],p.uses[4],p.uses[5],p.more);
+            }
+            g_catwalk = {}; g_deck = {};
+        }
+        g_elevatorFilm = elevator;
+        stereo::WatchLift(elevator);
+        g_lockWorldOn = static_cast<unsigned char>((g_lockWorldOn & kLockSetting) | (elevator ? kLockFilm : 0));
+        g_pairClock = {};
+        if (elevator)
+            g_filmSteps = 0;
+        else
+            VR_LOG_INFO("Elevator: the world was held still for the right eye in %lu frames%s.",
+                        g_filmSteps, g_impactReady ? "" : " (game clock hook unavailable)");
     }
     if (kind>=3 && locked)
         kind = 2;
@@ -910,6 +960,7 @@ HRESULT STDMETHODCALLTYPE Hook_Present(IDirect3DDevice9* device, const RECT* sou
                     if (stereoFrame && stereo::CinemaActive())
                     {
                         // Cutscene film: the game's image only (no hands, crosshair or reticles).
+                        if (g_elevatorFilm) g_deck.EndEye(g_eye);
                         xr::CaptureEye(device, g_eye);
                         mirrorEye = g_eye;
                     }
@@ -977,6 +1028,17 @@ HRESULT STDMETHODCALLTYPE Hook_Present(IDirect3DDevice9* device, const RECT* sou
                         hud_panel::Capture(device, g_eye);   // the HUD image to its panel
                         xr::CaptureEye(device, g_eye);
                         mirrorEye = g_eye;
+                        if (config.eyeCheck && xr::IsSteamVR())
+                        {
+                            if (const int pair = eye_check::AfterEye(device, g_eye, GetTickCount(), ExeDirectory()))
+                            {
+                                float a[3] = {}, b[3] = {};
+                                const bool ok = stereo::RenderEyePosition(0, a) && stereo::RenderEyePosition(1, b);
+                                VR_LOG_INFO("Eye check: pair %d saved (vr_eye_%d_left/right.bmp) | drawn from %s left (%.4f, %.4f, %.4f), "
+                                            "right (%.4f, %.4f, %.4f) m.", pair, pair, ok ? "eye positions" : "headset positions",
+                                            a[0], a[1], a[2], b[0], b[1], b[2]);
+                            }
+                        }
                     }
 
                     if (!stereoFrame || g_eye == 1)
@@ -1002,7 +1064,7 @@ HRESULT STDMETHODCALLTYPE Hook_Present(IDirect3DDevice9* device, const RECT* sou
             {
                 EyePose poses[2];
                 if (xr::GetEyePoses(poses))
-                    stereo::SetEyePoses(poses);
+                    stereo::SetEyePoses(poses, xr::IsSteamVR());
                 else
                     stereo::InvalidatePoses();
                 g_eye = 0;
@@ -1114,8 +1176,9 @@ HRESULT STDMETHODCALLTYPE Hook_Present(IDirect3DDevice9* device, const RECT* sou
             input::Update(controllers, xr::IsMenuMode(), gameplay, crouchScene, controllersPolled, stereo::GetAim());
             // Only a captured left eye may supply the next right-eye world.
             if (config.enemyStereo && stereo::IsActive() && xr::FrameBegun() && xr::ShouldRender() &&
-                !xr::IsMenuMode() && !movies::IsLoadingScreen() && !stereo::CinemaActive() &&
-                gamestate::PlayerHasControl() && (g_eye==0 || mirrorEye==0))
+                !xr::IsMenuMode() && !movies::IsLoadingScreen() &&
+                (stereo::CinemaActive() ? g_elevatorFilm : gamestate::PlayerHasControl()) &&
+                (g_eye==0 || mirrorEye==0))
                 enemy_stereo::BeginEye(g_eye,stereo::FrameNumber(),xr::DisplayTimeNs(),gamestate::CurrentPlayer());
             else
                 enemy_stereo::Reset();
@@ -1755,6 +1818,15 @@ HRESULT STDMETHODCALLTYPE Hook_DrawIndexedPrimitive(IDirect3DDevice9* device, D3
         hr = o_DrawIndexed(device, type, baseVertex, minIndex, numVertices, startIndex, primitiveCount);
         device->SetRenderState(D3DRS_CULLMODE, cull);
     }
+    else if (g_elevatorFilm && type==D3DPT_TRIANGLELIST && stereo::CinemaActive() &&
+             (catwalk::Gate(numVertices,primitiveCount) ||
+              (stereo::CatwalkDeck()>=1 && catwalk::Floor(numVertices,primitiveCount))))
+    {
+        const bool floor=catwalk::Floor(numVertices,primitiveCount);
+        hr = (floor ? g_deck : g_catwalk).DrawPanel(device,floor,[&] {
+            return o_DrawIndexed(device,type,baseVertex,minIndex,numVertices,startIndex,primitiveCount);
+        },g_eye,floor ? stereo::CatwalkDeck() : 2u);
+    }
     else
     {
         hr = o_DrawIndexed(device, type, baseVertex, minIndex, numVertices, startIndex, primitiveCount);
@@ -1810,6 +1882,7 @@ HRESULT STDMETHODCALLTYPE Hook_Reset(IDirect3DDevice9* device, D3DPRESENT_PARAME
                     params->BackBufferWidth, params->BackBufferHeight,
                     FormatName(params->BackBufferFormat), params->Windowed);
     xr::OnDeviceReset();
+    g_catwalk = {}; g_deck = {};
     sight::OnDeviceReset();
     focus::OnDeviceReset();
     wheel::OnDeviceReset();

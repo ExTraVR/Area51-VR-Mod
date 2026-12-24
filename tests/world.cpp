@@ -1,4 +1,5 @@
 // Exercise the actual Direct3D filters on x86. No live game or headset required.
+#include "../src/pair_time.hpp"
 #include "../src/stereo.cpp"
 #define MESON_NO_DRAW
 #include "../src/meson.cpp"
@@ -13,14 +14,16 @@ namespace movies {
 Rect SkipButton() { return {}; }
 float SkipProgress() { return 0; }
 bool IsSkippablePlaying() { return false; }
-bool CinemaSkippable() { return false; }
+bool CinemaSkippable() { return false; } bool IsLoadingScreen(){return false;} bool CinemaRescue(){return false;}
 bool CinemaTap() { return false; }
 bool StartScreenShowing() { return false; }
 }
 namespace skip_prompt { void Draw(uint8_t*, int, int, int, int, int, int, bool, float) {} }   // tested in skip_prompt.cpp
 namespace gpu_capture {   // tested in gpu_capture.cpp
-bool Copy(Target, IDirect3DDevice9*, IDirect3DSurface9*, ID3D11Device*, ID3D11DeviceContext*, ID3D11Texture2D*) { return false; }
+bool Copy(Target, IDirect3DDevice9*, IDirect3DSurface9*, ID3D11Device*, ID3D11DeviceContext*, ID3D11Texture2D*, bool) { return false; }
 void Reset() {}
+static bool ready=true;
+bool Finish(unsigned) { return ready; }
 bool Waiting() { return false; }
 }
 namespace vr_settings {
@@ -321,6 +324,79 @@ static void Camera()
     feet[1]+=12;
     simulate(0,0,0,0);
     CHECK(g.inJump && g.stablePos[1]>feet[1]+158);
+    // A real launch, then a press in mid-air: the view must keep following the
+    // same jump (no new start height, no 1.80x), and a held-over press that
+    // launches on landing knows its height from the first frame.
+    feet[1]-=12;
+    for(int i=0;i<90;++i) simulate(0,0,0,0);
+    CHECK(!g.inJump);
+    {
+        const float floor=feet[1];
+        const auto fly=[&](bool pressInAir) {
+            float worst=0, before=g.stablePos[1];
+            for (int f=0; f<98; ++f) {
+                const float t=f/90.f, up=540.f*t-500.f*t*t;
+                feet[1]=floor+(up>0?up:0);
+                if (pressInAir && (f==40 || f==70)) NoteJumpPressed();
+                simulate(0,0,0,0);
+                worst=std::fmax(worst,std::fabs(g.stablePos[1]-before));
+                before=g.stablePos[1];
+                if (f && f<90) CHECK(g.inJump && std::fabs(g_jumpPeakPredicted-145.8f)<.01f);
+                CHECK(g.stablePos[1]<floor+170+147.f);
+            }
+            return worst;
+        };
+        NoteJumpPressed();
+        NoteJumpLaunched(145.8f);
+        const float plain=fly(false);
+        NoteJumpLaunched(145.8f);   // held over until landing: no press this time
+        const float held=fly(true);
+        CHECK(plain<10.f && held<10.f);
+        // The game's own steps arrive up to 2 ms early or late. The shown jump must be
+        // smoother than the old filter made it, and still end on the floor.
+        const auto jitter=[&](bool arc) {
+            feet[1]=floor;
+            for(int i=0;i<90;++i) simulate(0,0,0,0);
+            CHECK(!g.inJump && std::fabs(g.stablePos[1]-floor-170)<.01f);
+            NoteJumpPressed(); NoteJumpLaunched(145.8f);
+            unsigned seed=7; float a=g.stablePos[1],b=a,rough=0,lowest=1e9f; int n=0;
+            for (int f=0; f<112; ++f) {
+                seed=seed*1103515245u+12345u;
+                const float t=(std::max)(0.f,f/90.f+(float((seed>>16)&1023)/1023.f-.5f)*.004f);
+                const float up=540.f*t-500.f*t*t;
+                feet[1]=floor+(up>0?up:0);
+                simulate(0,0,0,0);
+                if (!arc) g.jumpArc=false;
+                const float now=g.stablePos[1];
+                if (f>3 && f<92) { const float bend=now-2*b+a+1000.f/8100.f; rough+=bend*bend; ++n; }
+                lowest=std::fmin(lowest,now);
+                a=b; b=now;
+            }
+            CHECK(lowest>floor+170-3.5f);
+            return std::sqrt(rough/n);
+        };
+        const float before=jitter(false), after=jitter(true);
+        std::printf("Jump judder with 2 ms game jitter: %.3f cm before, %.3f cm now.\n",before,after);
+        CHECK(after<before*.35f);
+        // A ceiling at 60 cm: never far through it, and back down with the body.
+        feet[1]=floor;
+        for(int i=0;i<90;++i) simulate(0,0,0,0);
+        NoteJumpPressed(); NoteJumpLaunched(145.8f);
+        for (int f=0; f<80; ++f) {
+            const float t=f/90.f, up=540.f*t-500.f*t*t, hit=.1258f;
+            const float down=60.f-500.f*(t-hit)*(t-hit);
+            feet[1]=floor+(t<hit ? up : down>0 ? down : 0);
+            simulate(0,0,0,0);
+            CHECK(g.stablePos[1]<floor+170+64.f && g.stablePos[1]>floor+170-3.5f);
+        }
+        feet[1]=floor;
+        for(int i=0;i<90;++i) simulate(0,0,0,0);
+        CHECK(!g.inJump && std::fabs(g.stablePos[1]-floor-170)<.01f);
+        NoteJumpPressed();
+        feet[1]+=12;
+        simulate(0,0,0,0);
+        CHECK(g.inJump);
+    }
     // A teleport between the eyes must never submit a mixed pair.
     const auto rejected=g.rejectedPairs;
     feet[0]+=400;
@@ -384,16 +460,46 @@ static void Camera()
 namespace vr::xr {
 static int expectedLayers;
 static int submits;
+static int acquired, released;
+static bool expectJoined;
+static XrResult XRAPI_CALL AcquireTest(XrSwapchain handle,const XrSwapchainImageAcquireInfo*,uint32_t* index)
+{
+    CHECK(handle==3 && acquired==released);
+    *index=0;
+    ++acquired;
+    return XR_SUCCESS;
+}
+static XrResult XRAPI_CALL WaitTest(XrSwapchain handle,const XrSwapchainImageWaitInfo*)
+{
+    CHECK(handle==3 && acquired==released+1);
+    return XR_SUCCESS;
+}
+static XrResult XRAPI_CALL ReleaseTest(XrSwapchain handle,const XrSwapchainImageReleaseInfo*)
+{
+    CHECK(handle==3 && acquired==released+1);
+    ++released;
+    return XR_SUCCESS;
+}
 static XrPosef screen;
 static XrResult XRAPI_CALL Inspect(XrSession,const XrFrameEndInfo* end)
 {
     ++submits;
+    CHECK(acquired==released && !g_stereoImage.held);
     CHECK(end->layerCount==unsigned(expectedLayers));
-    if (!g_cinemaMode) {
+    if (!expectedLayers) return XR_SUCCESS;
+    if (!g_cinemaMode || g_projectedFilm[0]) {
         CHECK(end->layers[0]->type==XR_TYPE_COMPOSITION_LAYER_PROJECTION);
         const auto* layer=reinterpret_cast<const XrCompositionLayerProjection*>(end->layers[0]);
         CHECK(layer->viewCount==2);
-        CHECK(std::fabs(layer->views[1].pose.position.x-layer->views[0].pose.position.x-.063f)<1e-6f);
+        for (int i=0;i<2;++i) {
+            const auto& image=layer->views[i].subImage;
+            CHECK(image.swapchain==(expectJoined ? 3 : g_swapchains[i].handle));
+            CHECK(image.imageRect.offset.x==(expectJoined?i*3840:0) && image.imageRect.offset.y==0);
+            CHECK(image.imageRect.extent.width==3840 && image.imageRect.extent.height==2160);
+            CHECK(std::memcmp(&layer->views[i].fov,&g_views[i].fov,sizeof(XrFovf))==0);
+        }
+        CHECK(std::fabs(layer->views[1].pose.position.x-layer->views[0].pose.position.x-
+                        (g_steamVR ? .0663f : .063f))<1e-6f);
         return XR_SUCCESS;
     }
     for(int i=0;i<expectedLayers;++i) {
@@ -417,6 +523,93 @@ static void Submit(bool left,bool right,int layers)
     expectedLayers=layers;
     EndFrame();
     CHECK(submits==before+1 && !FrameBegun());
+}
+static void SteamFilm()
+{
+    g_steamVR=true;
+    EyePose poses[2]{};
+    screen_overlay::FilmScreen image[2];
+    const XrPosef flat={{0,0,0,1},{0,0,-2}};
+    for (int i=0;i<2;++i) {
+        auto& eye=g_views[i];
+        eye.pose={{0,0,0,1},{i?.03315f:-.03315f,0,0}};
+        eye.fov={ (i?-40.f:-54.f)/kRadToDeg,(i?54.f:40.f)/kRadToDeg,42.f/kRadToDeg,-54.f/kRadToDeg };
+        CHECK(FilmScreenForEye(flat,{2.87f,1.61f},eye,3840,2160,image[i]));
+        CHECK(image[i].count==4);
+        auto& p=image[i].points[0];
+        // Reconstruct the upper left corner in tracking space from its pixel.
+        const float x=std::tan(eye.fov.angleLeft)+(p.x+.5f)/3840*(std::tan(eye.fov.angleRight)-std::tan(eye.fov.angleLeft));
+        CHECK(std::fabs(x/p.rhw+eye.pose.position.x+1.435f)<1e-5f);
+        CHECK(p.u==0 && p.v==0 && image[i].points[2].u==1 && image[i].points[2].v==1);
+    }
+    CHECK(image[0].points[0].y==image[1].points[0].y);
+    screen_overlay::FilmScreen clipped;
+    XrView turn=g_views[0];
+    turn.pose.orientation={0,.70710678f,0,.70710678f};
+    CHECK(FilmScreenForEye(flat,{2.87f,1.61f},turn,3840,2160,clipped));
+    CHECK(clipped.count>=3 && clipped.count<=5);
+    turn.pose.orientation={0,1,0,0};
+    CHECK(FilmScreenForEye(flat,{2.87f,1.61f},turn,3840,2160,clipped) && !clipped.count);
+    g_frameBegun=true;
+    CHECK(GetEyePoses(poses));
+    SetEyePoses(poses,true);
+    Submit(true,true,1);
+    p_xrAcquireSwapchainImage=&AcquireTest;
+    p_xrWaitSwapchainImage=&WaitTest;
+    p_xrReleaseSwapchainImage=&ReleaseTest;
+    g_stereoImage.chain.handle=3;
+    g_stereoImage.chain.width=7680;
+    g_stereoImage.chain.height=2160;
+    auto capture=[](bool right) {
+        CHECK(AcquireStereoImage(0,3840,2160));
+        g_stereoImage.written=1;
+        if (right) {
+            CHECK(AcquireStereoImage(1,3840,2160));
+            g_stereoImage.written|=2;
+        }
+        CHECK(acquired==released+1);
+    };
+    expectJoined=true;
+    for (int skip=0;skip<2;++skip) {
+        SetCinemaMode(true);
+        capture(true);
+        g_projectedFilm[0]=g_projectedFilm[1]=true;
+        Submit(true,true,1);
+        if (skip) {
+            capture(false);
+            g_projectedFilm[1]=false;
+            Submit(true,false,0);
+            Submit(true,true,0); // one eye fell back to unprojected
+        }
+        g_projectedFilm[0]=g_projectedFilm[1]=false;
+        SetCinemaMode(false);
+        CHECK(g_resumePending);
+        Submit(true,false,0);
+        CHECK(g_resumePending);
+        capture(true);
+        Submit(true,true,1);
+        CHECK(!g_resumePending);
+    }
+    gpu_capture::ready=false;
+    capture(true);
+    Submit(true,true,0);
+    gpu_capture::ready=true;
+    CHECK(acquired==6 && released==6);
+    expectJoined=false;
+    g_systemProps.graphicsProperties.maxSwapchainImageWidth=6400;
+    CHECK(!AcquireStereoImage(0,3840,2160));
+    Submit(true,true,1);
+    g_stereoImage={};
+    g_systemProps.graphicsProperties.maxSwapchainImageWidth=0;
+    std::puts("PASS: one acquire/release for two SteamVR views, interrupted pair discarded, size fallback.");
+    const float lens=.77f;
+    CHECK(cull::FilmTangent(lens,4.6f,10,1,true)>=lens+.5f);
+    CHECK(cull::FilmTangent(lens,4.6f,10,1,false)<1.1f);
+    CHECK(cull::FilmTangent(lens,4.6f,0,1,true)==4.6f);
+    g_steamVR=false;
+    SetEyePoses(poses,false);
+    Submit(true,true,1);
+    std::puts("PASS: SteamVR film, clipped screen, interrupted pairs and stereo return at 66.3 mm, VDXR still 63 mm.");
 }
 static void Layers()
 {
@@ -442,6 +635,7 @@ static void Layers()
     Submit(true,true,1);
     testConfig.cutsceneDepth=1;
     SetCinemaMode(false);
+    SteamFilm();
     std::puts("PASS: OpenXR layer IPD, stable screen, per-eye visibility, cut fallback, flat mode and missing frames.");
 }
 }
@@ -768,6 +962,159 @@ static void ScannerMount()
     std::puts("PASS: both eyes, scanner boot and hold, device and laser origin move 2 cm together, arm and aim unchanged.");
 }
 
+// Deep Underground's double hatch, seen down the shaft as in the elevator cutscene:
+// how often a pixel can't tell the upper copy from the lower (24-bit depth).
+static double HatchFlicker(float lowerX,float from,float to)
+{
+    g=State{};
+    Eyes();
+    g.active=g.haveSceneProj=g.haveSceneView=true;
+    g.sceneProj=Projection();
+    g.sceneProj.m[2][2]=50000.f/49990.f;
+    g.sceneProj.m[3][2]=-10.f*g.sceneProj.m[2][2];
+    int wrong=0,total=0;
+    for(float y=from;y>to;y-=37.3f) for(int e=0;e<2;++e) {
+        g.eye=e;
+        const float eye[]={-13200,y,2300};
+        g.gameView=g.renderView=Mul(LevelCamera(eye,.3f,1),PitchUp(80));
+        g.w2cDirty=true;
+        const Mat4 w2c=Mul(g.gameView,g.sceneProj);
+        const auto upper=Shader(Mul(Translation(-12500,-19200,0),w2c));
+        const auto lower=Shader(Mul(Translation(lowerX,-19201,0),w2c));
+        for(int i=0;i<40;++i) {
+            const double x=-1100+13.7*i, z=1700+17.1*i;
+            double c[4];
+            for(int k=0;k<4;++k) c[k]=x*upper.m[0][k]+50*upper.m[1][k]+z*upper.m[2][k]+upper.m[3][k];
+            if(c[3]<20) continue;
+            const double near24=std::floor(Project(upper,x,50,z).z*16777215+.5);
+            const double far24=std::floor(Project(lower,x-(lowerX+12500),50,z).z*16777215+.5);
+            wrong+=near24>=far24;
+            ++total;
+        }
+    }
+    CHECK(total>1000);
+    return 100.*wrong/total;
+}
+
+// The doubled wall panel behind the elevator, through the real upload path: how often a
+// pixel can't tell the lower copy (Y 0) from the upper one (Y 800) where they overlap.
+static double WallFlicker(double upperX,float from,float to)
+{
+    g=State{};
+    Eyes();
+    g.active=g.posesValid=g.haveSceneProj=g.haveSceneView=true;
+    g.sceneProj=Projection();
+    g.sceneProj.m[2][2]=50000.f/49990.f;
+    g.sceneProj.m[3][2]=-10.f*g.sceneProj.m[2][2];
+    int wrong=0,total=0;
+    for(float y=from;y>to;y-=37.3f) for(int e=0;e<2;++e) {
+        g.eye=e;
+        const float eye[]={-12500,y,300};
+        g.gameView=g.renderView=Mul(LevelCamera(eye,.3f,1),PitchUp(80));
+        g.w2cDirty=true;
+        const Mat4 w2c=Mul(g.gameView,g.sceneProj);
+        Mat4 made[2];
+        for(int copy=0;copy<2;++copy) {
+            const auto send=Shader(Mul(copy?Translation(static_cast<float>(upperX),800,2400):Translation(-12500,0,2400),w2c));
+            float scratch[16];
+            const float* got=FilterVertexShaderConstants(0,&send.m[0][0],4,scratch,4);
+            std::memcpy(&made[copy],got,sizeof(Mat4));
+        }
+        const auto lower=made[0],upper=made[1];
+        for(int i=0;i<40;++i) {
+            const double x=-1100+53.7*i, h=810+19.3*i;
+            double c[4];
+            for(int k=0;k<4;++k) c[k]=x*lower.m[0][k]+h*lower.m[1][k]+lower.m[3][k];
+            if(c[3]<20) continue;
+            const double front=std::floor(Project(lower,x,h,0).z*16777215+.5);
+            const double back=std::floor(Project(upper,x-(upperX+12500),h-800,0).z*16777215+.5);
+            wrong+=front>=back;
+            ++total;
+        }
+    }
+    CHECK(total>1000);
+    return 100.*wrong/total;
+}
+
+static void Wall()
+{
+    const double before=WallFlicker(-12501.5,10000,3000), after=WallFlicker(-12500,10000,3000);
+    std::printf("Elevator wall: %.1f%% of sampled pixels ambiguous before, %.1f%% after.\n",before,after);
+    CHECK(before>20 && after==0);
+    // Only the upper copy, only from above, and never as a jump.
+    const double upper[]={-12500,800,2400,1},lower[]={-12500,0,2400,1},next[]={-12500,2400,2400,1},across[]={-12500,800,-2400,1};
+    CHECK(hatch::WallPush(upper,6000)==hatch::kWallPush && !hatch::WallPush(upper,2400) && !hatch::WallPush(upper,1000));
+    CHECK(!hatch::WallPush(lower,6000) && !hatch::WallPush(next,6000) && !hatch::WallPush(across,6000));
+    for(double y=2000;y<6000;y+=5) CHECK(std::fabs(hatch::WallPush(upper,y+5)-hatch::WallPush(upper,y))<.06);
+    // No gap opens at either end of the panel for a steep look down the wall.
+    for(double slope=.5;slope<=35;slope+=.5) CHECK(1600-slope*hatch::kWallPush>800);
+}
+
+// The elevator film's clock: the lift falls 7.3 m/s and both eyes must see it in one place,
+// while the film still runs at its real speed.
+static void FilmClock()
+{
+    double worst[2]={},total[2]={},real=0;
+    for(int fixed=0;fixed<2;++fixed) {
+        pair_time::Clock clock;
+        double at=0,left=0; real=0;
+        for(int i=0;i<10000;++i) {
+            const float t=i%97==0 ? .0004f : .0045f+.002f*float(i%5)/4;
+            real+=t;
+            at+=fixed ? clock.Step(t,i&1,pair_time::kFilmStep) : t;
+            if(i&1) worst[fixed]=(std::max)(worst[fixed],(at-left)*730); else left=at;
+        }
+        total[fixed]=at+clock.carried;
+    }
+    std::printf("Elevator lift between the eyes: up to %.2f cm before, %.2f cm after.\n",worst[0],worst[1]);
+    CHECK(worst[0]>3 && worst[1]<.2);
+    CHECK(std::fabs(total[1]-real)<.02);
+    pair_time::Clock clock;
+    CHECK(clock.Step(.005f,true,pair_time::kFilmStep)>0);
+    CHECK(clock.Step(2.f,false,pair_time::kFilmStep)==2.f && clock.carried==0);
+    // The lift is measured once per pair, and the fixed pieces on its line don't count.
+    g.watchLift=false; WatchLift(true);
+    const double lift[]={-13200,8123.4,2400,1},moved[]={-13200,8119.4,2400,1},wall[]={-13200,800,2400,1};
+    const auto frame=g_frameNo; const int eye=g.eye;
+    g.eye=0; NoteLift(wall); CHECK(!g.liftSeen); NoteLift(lift);
+    ++g_frameNo; g.eye=1; NoteLift(wall); NoteLift(moved); NoteLift(moved);
+    CHECK(g.liftPairs==1 && std::fabs(g.liftWorst-4)<.001);
+    WatchLift(false); g_frameNo=frame; g.eye=eye;
+}
+
+static void Hatch(const char* catwalks)
+{
+    Wall();
+    FilmClock();
+    const double before=HatchFlicker(-12501.5f,10000,-18900), after=HatchFlicker(-12500,10000,-18900);
+    std::printf("Elevator hatch: %.1f%% of sampled pixels ambiguous before, %.1f%% after.\n",before,after);
+    CHECK(before>20 && after==0);
+    // Only the lower copy, and only from above.
+    const double lower[]={-12500,-19201,0,1},upper[]={-12500,-19200,0,1},other[]={-12500,-19201,40,1};
+    CHECK(hatch::Drop(lower,-10000)>0 && !hatch::Drop(lower,-19300) && !hatch::Drop(upper,-10000) && !hatch::Drop(other,-10000));
+    // Run all six walkways through the actual clip reconstruction.
+    g.cinema=true;
+    for (int eye=0;eye<2;++eye) {
+        g.eye=eye;
+        g.w2cDirty=true;
+        const auto basis=Mul(g.gameView,g.sceneProj);
+        if (catwalks) {
+            std::ifstream tiles(catwalks);
+            unsigned counts[7]={},deck;
+            float x,y,z;
+            while (tiles>>deck>>x>>y>>z) {
+                Shader(Mul(Translation(x,y,z),basis));
+                CHECK(deck>=1 && deck<=6 && CatwalkDeck()==deck);
+                ++counts[deck];
+            }
+            for (unsigned i=1;i<=6;++i) CHECK(counts[i]==(i==4 ? 28u : 20u));
+        }
+        Shader(Mul(Translation(-13100,-4800,1400),basis));
+        CHECK(!CatwalkDeck());
+    }
+    if (catwalks) std::puts("PASS: both eyes identify all 128 retail floor pieces across six decks, excluding the shaft hatch.");
+}
+
 int main(int argc,char** argv)
 {
     const float pos[3]={-11533.f,-1526.7f,10705.1f};
@@ -779,9 +1126,16 @@ int main(int argc,char** argv)
     Geometry();
     Camera();
     Film();
+    Hatch(argc>2 ? argv[2] : nullptr);
     ScopeProjection();
     ScopeTracking();
     ScannerLook();
     ScannerMount();
     std::puts("PASS: world stability");
+}
+namespace vr::screen_overlay {
+bool DrawCursor(IDirect3DDevice9*,IDirect3DSurface9*,float,float){return false;}
+bool DrawPrompt(IDirect3DDevice9*,IDirect3DSurface9*,int,int,int,bool,float){return false;}
+IDirect3DSurface9* ProjectFilm(IDirect3DDevice9*,IDirect3DSurface9*,const FilmScreen&){return nullptr;}
+void OnDeviceReset(){}
 }

@@ -1,7 +1,8 @@
 $ErrorActionPreference='Stop'
 Push-Location (Join-Path $PSScriptRoot '..')
 try {
-    $cmd='call "C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars32.bat" >nul && cl /nologo /EHsc /std:c++17 /O2 /W4 /permissive- /MT /utf-8 /DWIN32_LEAN_AND_MEAN /DNOMINMAX /DUNICODE /D_UNICODE /D_CRT_SECURE_NO_WARNINGS /Ibuild\_deps\vkheaders-src\include /Fo:build\gpu_capture_test.obj /Fe:build\gpu_capture_test.exe tests\gpu_capture.cpp /link d3d11.lib dxgi.lib user32.lib'
+    New-Item -ItemType Directory -Force build\gpu_capture_obj | Out-Null
+    $cmd='call "C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars32.bat" >nul && cl /nologo /EHsc /std:c++17 /O2 /W4 /permissive- /MT /utf-8 /DWIN32_LEAN_AND_MEAN /DNOMINMAX /DUNICODE /D_UNICODE /D_CRT_SECURE_NO_WARNINGS /Ibuild\_deps\vkheaders-src\include /Fo:build\gpu_capture_obj\ /Fe:build\gpu_capture_test.exe tests\gpu_capture.cpp src\skip_prompt.cpp src\smooth_text.cpp /link d3d11.lib dxgi.lib user32.lib gdi32.lib'
     & $env:ComSpec /d /c $cmd
     if ($LASTEXITCODE) { throw 'GPU capture test build failed' }
     $oldPath=$env:DXVK_LOG_PATH; $oldLevel=$env:DXVK_LOG_LEVEL

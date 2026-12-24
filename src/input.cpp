@@ -820,7 +820,7 @@ struct Footing {
     int lastZone=-1, lastStop=-1;
 };
 Footing g_footing;
-unsigned long g_jumpActs[4]={};
+unsigned long g_jumpActs[5]={};
 constexpr float kGateScriptAt[3]={6275.f,-5775.f,8975.f};
 constexpr uint64_t kGateStage=0xF2A1957400010001ull;
 
@@ -904,9 +904,13 @@ void PlatformStep(uintptr_t player)
             *reinterpret_cast<unsigned*>(physics+platform::kTracking)=0;
         }
         const int i=static_cast<int>(act);
+        const float gravity=std::fabs(Field<float>(physics,platform::kGravity));
+        if (act!=platform::Act::Retried && gravity>1.f && velocity[1]>1.f)
+            stereo::NoteJumpLaunched(velocity[1]*velocity[1]/(2.f*gravity));
         if (g_jumpActs[i]++<12)
             VR_LOG_INFO("Platforming: %s jump, take-off %.0f cm/s.",
                         act==platform::Act::Native ? "game" : act==platform::Act::Buffered ? "early-press (on landing)" :
+                        act==platform::Act::Retried ? "restarted (the game had cancelled it)" :
                         "late-press (just off an edge)",velocity[1]);
     } __except (EXCEPTION_EXECUTE_HANDLER) {}
 }
@@ -1699,6 +1703,17 @@ void Update(const xr::ControllerInput& c, bool menuMode, bool gameplay, bool cro
                         (dual ? dualFire : smpFire && !reload::BlocksFire()) ||
                         g_scanFire;
     if (rifle::SmpFireReleaseRequired() && g_mouseLeft.down) g_mouseLeft.downAt=now-kMinHoldMs;
+    // Log only (user, Dec 23: on a new install the first pistol did not fire).
+    static bool prevPull=false;
+    static int pullsLogged=0;
+    if (controllersPolled && c.trigger[1] && !prevPull && !menuMode && pullsLogged<60) {
+        ++pullsLogged;
+        VR_LOG_INFO("Trigger: pulled, %s | gameplay %d, control %d, arms shown %d, unarmed %d, scanner in hand %d busy %d held %d, "
+                    "menu pull %d, gun blocks %d, weapon %s", g_mouseLeft.want ? "sent to the game" : "NOT sent",
+                    gameplay, gamestate::PlayerHasControl(), stereo::GameArmsShown(), wheel::Unarmed(), scannerInHand,
+                    scanner::Busy(), scanHeld, preventMenuShot[1], reload::BlocksFire(), gamestate::CurrentWeaponType());
+    }
+    if (controllersPolled) prevPull=c.trigger[1];
     // Do not carry the normal 70 ms button minimum across the device change.
     if ((wasScanning && !g_scanFire) || (scanOwnsPrimary && !g_scanFire && !menuMode))
         g_mouseLeft.downAt = now-kMinHoldMs;

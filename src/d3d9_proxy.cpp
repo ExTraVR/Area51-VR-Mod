@@ -18,6 +18,8 @@
 
 static_assert(sizeof(void*) == 4, "A51-VR-Mod must be built as 32-bit (x86): A51.exe is a 32-bit game.");
 
+namespace vr { extern bool g_defaultKeysRestored; }   // dllmain.cpp
+
 namespace {
 
 HMODULE        g_realD3D9 = nullptr;
@@ -60,6 +62,9 @@ HMODULE RealD3D9()
     std::call_once(g_startOnce, [] {
         VR_LOG_INFO("%s %s starting (32-bit, built %s %s)", A51VR_NAME, A51VR_VERSION, __DATE__, __TIME__);
         vr::LoadConfig();
+        if (vr::g_defaultKeysRestored)
+            VR_LOG_INFO("Keys: UserInputConfig.ini moved the keys the controllers press (a fresh install has fire on Enter). "
+                        "It is now UserInputConfig.before_vr.ini and the game uses its default keys.");
         LoadRealD3D9();
     });
     return g_realD3D9;

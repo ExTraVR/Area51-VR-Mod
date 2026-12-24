@@ -204,7 +204,7 @@ int FindGlobalView(uint8_t* sView)
 }
 
 // Enlarge g_View's field of view and viewport by the same factor.
-void Widen(uint8_t* w2v)
+void Widen(uint8_t* w2v, float filmNear)
 {
     float&   xfov = At<float>(w2v, g_layout.xfov);
     const float ps = At<float>(w2v, g_layout.pixelScale);
@@ -220,8 +220,20 @@ void Widen(uint8_t* w2v)
     if (width <= 0 || height <= 0 || tx <= 0.0f || ty <= 0.0f)
         return;
 
-    const float kx = g_tangent > tx ? g_tangent / tx : 1.0f;
-    const float ky = g_tangent > ty ? g_tangent / ty : 1.0f;
+    float wantX = g_tangent, wantY = g_tangent;
+    if (filmNear > 0.f)
+    {
+        const float depth = GetConfig().cutsceneDepth;
+        wantX = FilmTangent(tx, g_tangent, filmNear, depth, true);
+        wantY = FilmTangent(ty, g_tangent, filmNear, depth, false);
+        static bool logged = false;
+        if (!logged)
+            VR_LOG_INFO("SteamVR film: scenery follows the film lens with room for both eyes (%.1f x %.1f degrees).",
+                        114.59156f * std::atan(wantX), 114.59156f * std::atan(wantY));
+        logged = true;
+    }
+    const float kx = wantX > tx ? wantX / tx : 1.0f;
+    const float ky = wantY > ty ? wantY / ty : 1.0f;
     if (kx < 1.001f && ky < 1.001f)
         return;
 
@@ -313,7 +325,7 @@ void SetRequiredTangent(float tangent)
     g_tangent = tangent;
 }
 
-void OnSetTransform(D3DTRANSFORMSTATETYPE state, const D3DMATRIX* matrix)
+static void UpdateVisibility(D3DTRANSFORMSTATETYPE state, const D3DMATRIX* matrix)
 {
     if (!matrix || g_gaveUp)
         return;
@@ -385,7 +397,9 @@ void OnSetTransform(D3DTRANSFORMSTATETYPE state, const D3DMATRIX* matrix)
         uint8_t* cand = g_cands[i];
         if (std::memcmp(cand + g_layout.orient, w2v + g_layout.orient, static_cast<size_t>(g_layout.signatureBytes)) == 0)
         {
-            Widen(cand);
+            const float filmNear = stereo::CinemaActive() && xr::IsSteamVR() && matrix->m[2][2] > 0.f
+                ? -matrix->m[3][2] / matrix->m[2][2] : 0.f;
+            Widen(cand, filmNear);
             if (stereo::HeadAimActive() && GetConfig().cullFollowsHead)
                 AimAtHead(cand, view);
             any = true;
@@ -420,6 +434,16 @@ void OnSetTransform(D3DTRANSFORMSTATETYPE state, const D3DMATRIX* matrix)
         }
         std::memcpy(g_cands, merged, sizeof(merged));
         g_candCount = total;
+    }
+}
+
+void OnSetTransform(D3DTRANSFORMSTATETYPE state, const D3DMATRIX* matrix)
+{
+    __try { UpdateVisibility(state, matrix); }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        g_gaveUp = true;
+        VR_LOG_WARN("Culling: could not access the camera safely. Leaving visibility to the game.");
     }
 }
 

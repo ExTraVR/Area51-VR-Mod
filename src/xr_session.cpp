@@ -4,16 +4,22 @@
 #include "gpu_capture.hpp"
 #include "log.hpp"
 #include "movies.hpp"
+#include "screen_overlay.hpp"
+#include "pacing.hpp"
+#include "eye_pair.hpp"
 #include "skip_prompt.hpp"
+#include "stick_pause.hpp"
 #include "vr_settings.hpp"
 #include "stereo.hpp"
 #include "version.hpp"
 
 #include <windows.h>
+#include <tlhelp32.h>
 #include <unknwn.h>
 #include <d3d11.h>
 #include <dxgi.h>
 #include <d3d9.h>
+#include <DirectXMath.h>
 
 // XR_USE_PLATFORM_WIN32, XR_USE_GRAPHICS_API_D3D11 and XR_NO_PROTOTYPES come from CMake.
 #include <openxr/openxr.h>
@@ -97,6 +103,11 @@ XrSpace                g_localSpace     = XR_NULL_HANDLE;
 // LOCAL origin was set). g_localSpace is LOCAL moved up by g_eyeLockY metres, so the headset's
 // height at the lock is the game's eye height; crouching still lowers you from there.
 float                  g_eyeLockY       = 0.0f;
+// Over SteamVR g_localSpace stays LOCAL for the whole session and the mod subtracts the height
+// itself: everything read from the space loses HeldY(), everything handed over gets it back.
+// (User, Dec 23: over Steam Link the 3D broke after cutscenes and loads, when the lock used to
+// destroy and replace the space. Not proven to be the cause.)
+float HeldY();
 bool                   g_eyeLockPending = false;
 DWORD                  g_eyeLockAfter   = 0;      // GetTickCount() before which the lock waits
 const char*            g_eyeLockWhy     = "";
@@ -119,6 +130,15 @@ struct EyeSwapchain
     std::vector<XrSwapchainImageD3D11KHR>  images;
 };
 EyeSwapchain g_swapchains[2];
+// SteamVR reads two non-overlapping rectangles of one acquired image.
+// Keep ownership from the left copy through the right copy and its fence.
+struct StereoImage
+{
+    EyeSwapchain chain;
+    uint32_t index = 0;
+    unsigned written = 0;
+    bool held = false, disabled = false;
+} g_stereoImage;
 EyeSwapchain g_menuSwapchain;
 EyeSwapchain g_hudSwapchain;            // HUD panel (hud_panel.cpp)
 XrSpace      g_viewSpace = XR_NULL_HANDLE;
@@ -133,6 +153,8 @@ XrFrameState g_frameState = { XR_TYPE_FRAME_STATE };
 XrView       g_views[2]   = { { XR_TYPE_VIEW }, { XR_TYPE_VIEW } };
 bool         g_viewsValid = false;
 bool         g_eyeCaptured[2] = { false, false };
+bool         g_projectedFilm[2] = {};
+bool         g_filmUnavailable = false, g_resumePending = false;
 bool         g_menuCaptured   = false;
 
 // Menu screen: a world-locked quad, placed in front of the head when menu mode starts.
@@ -182,6 +204,8 @@ bool        g_loggedControllers = false;
 IDirect3DSurface9*   g_readback       = nullptr;
 UINT                 g_readbackWidth  = 0;
 UINT                 g_readbackHeight = 0;
+UINT                 g_screenWidth    = 0;       // the game's picture, however it is copied
+UINT                 g_screenHeight   = 0;
 D3DFORMAT            g_readbackFormat = D3DFMT_UNKNOWN;
 std::vector<uint8_t> g_swizzle;
 bool                 g_gpuCaptureOk   = true;   // false after a failed GPU copy, until a device reset
@@ -193,6 +217,23 @@ unsigned long long g_framesEmpty     = 0;
 unsigned long long g_eyesCaptured    = 0;
 double             g_captureMsTotal  = 0.0;
 unsigned long long g_captureSamples  = 0;
+bool               g_steamVR         = false;   // the runtime is SteamVR (Steam Link and its headsets)
+double             g_finishMsTotal   = 0.0;     // waiting for finished eye pictures, since the last stats
+double             g_finishMsWorst   = 0.0;
+unsigned long      g_finishWaits     = 0, g_finishLate = 0;
+pacing::Meter      g_pacing;
+eye_pair::Meter    g_eyePair;
+float HeldY() { return g_steamVR ? g_eyeLockY : 0.0f; }
+XrPosef Handed(XrPosef pose) { pose.position.y += HeldY(); return pose; }
+double             g_paceWaitMs = 0.0, g_paceBegun = 0.0;   // this frame's xrWaitFrame, and when drawing began
+unsigned           g_hitchesLogged = 0;
+double NowMs()
+{
+    LARGE_INTEGER t, f;
+    QueryPerformanceCounter(&t);
+    QueryPerformanceFrequency(&f);
+    return 1000.0 * static_cast<double>(t.QuadPart) / static_cast<double>(f.QuadPart);
+}
 unsigned long long g_captureOnGpu    = 0;   // of those samples, copied without system memory
 
 // One-time warnings
@@ -427,6 +468,8 @@ void DestroySwapchain(EyeSwapchain& swapchain)
 
 void DestroySwapchains()
 {
+    DestroySwapchain(g_stereoImage.chain);
+    g_stereoImage = {};
     for (EyeSwapchain& swapchain : g_swapchains)
         DestroySwapchain(swapchain);
     DestroySwapchain(g_menuSwapchain);
@@ -746,7 +789,8 @@ bool PointAtMenu(int hand, float& u, float& v, bool clampToPanel = false)
     if ((location.locationFlags & needed) != needed)
         return false;
 
-    const XrVector3f origin = location.pose.position;
+    XrVector3f origin = location.pose.position;
+    origin.y -= HeldY();
     const XrVector3f dir    = Rotate(location.pose.orientation, { 0.0f, 0.0f, -1.0f });
     const XrVector3f normal = Rotate(g_menuPose.orientation, { 0.0f, 0.0f, 1.0f });
     const float facing = dir.x * normal.x + dir.y * normal.y + dir.z * normal.z;
@@ -825,14 +869,11 @@ void HandleSessionStateChange(XrSessionState newState)
 // ---------------------------------------------------------------------------
 // Public API
 // ---------------------------------------------------------------------------
-bool Initialize()
+namespace {
+
+// Loads the active runtime and finds its headset.
+bool OpenHeadset()
 {
-    if (g_initAttempted)
-        return g_session != XR_NULL_HANDLE;
-    g_initAttempted = true;
-
-    VR_LOG_INFO("OpenXR: initializing...");
-
     if (!LoadLoader() || !CheckExtensions())
         return false;
 
@@ -853,6 +894,7 @@ bool Initialize()
 
     XrInstanceProperties instanceProps = { XR_TYPE_INSTANCE_PROPERTIES };
     VR_XR_CHECK(p_xrGetInstanceProperties(g_instance, &instanceProps));
+    g_steamVR = std::strstr(instanceProps.runtimeName, "SteamVR") != nullptr;
     VR_LOG_INFO("OpenXR: runtime \"%s\" version %u.%u.%u", instanceProps.runtimeName,
                 static_cast<unsigned>(XR_VERSION_MAJOR(instanceProps.runtimeVersion)),
                 static_cast<unsigned>(XR_VERSION_MINOR(instanceProps.runtimeVersion)),
@@ -864,10 +906,81 @@ bool Initialize()
     const XrResult systemResult = p_xrGetSystem(g_instance, &systemInfo, &g_systemId);
     if (systemResult == XR_ERROR_FORM_FACTOR_UNAVAILABLE)
     {
-        VR_LOG_ERROR("OpenXR: no headset available. Is Virtual Desktop connected and streaming?");
+        VR_LOG_ERROR("OpenXR: no headset available. Is it connected through Virtual Desktop or SteamVR?");
         return false;
     }
     VR_XR_CHECK(systemResult);
+    return true;
+}
+
+// The loader lets go of the runtime with the instance, so the next one can be another runtime.
+void CloseInstance()
+{
+    if (g_instance == XR_NULL_HANDLE)
+        return;
+    PFN_xrDestroyInstance destroy = nullptr;
+    if (XR_SUCCEEDED(p_xrGetInstanceProcAddr(g_instance, "xrDestroyInstance",
+                                             reinterpret_cast<PFN_xrVoidFunction*>(&destroy))) && destroy)
+        destroy(g_instance);
+    g_instance = XR_NULL_HANDLE;
+    g_systemId = XR_NULL_SYSTEM_ID;
+}
+
+// steamxr_win32.json of the SteamVR that is running now, or empty. SteamVR is never started from here.
+std::wstring RunningSteamVRRuntime()
+{
+    DWORD id = 0;
+    const HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snapshot == INVALID_HANDLE_VALUE)
+        return {};
+    PROCESSENTRY32W entry = { sizeof(entry) };
+    for (BOOL more = Process32FirstW(snapshot, &entry); more && !id; more = Process32NextW(snapshot, &entry))
+        if (_wcsicmp(entry.szExeFile, L"vrserver.exe") == 0)
+            id = entry.th32ProcessID;
+    CloseHandle(snapshot);
+    if (!id)
+        return {};
+
+    wchar_t path[MAX_PATH * 2] = {};
+    DWORD length = ARRAYSIZE(path);
+    const HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, id);
+    const bool known = process && QueryFullProcessImageNameW(process, 0, path, &length);
+    if (process)
+        CloseHandle(process);
+    // ...\SteamVR\bin\win64\vrserver.exe: the file is in the SteamVR folder.
+    std::wstring folder = known ? path : L"";
+    for (size_t slash; (slash = folder.find_last_of(L'\\')) != std::wstring::npos;)
+    {
+        folder.resize(slash);
+        const std::wstring json = folder + L"\\steamxr_win32.json";
+        if (GetFileAttributesW(json.c_str()) != INVALID_FILE_ATTRIBUTES)
+            return json;
+    }
+    VR_LOG_WARN("OpenXR: SteamVR is running but has no support for 32-bit games. Update SteamVR (2.17 or newer).");
+    return {};
+}
+
+} // namespace
+bool Initialize()
+{
+    if (g_initAttempted)
+        return g_session != XR_NULL_HANDLE;
+    g_initAttempted = true;
+
+    VR_LOG_INFO("OpenXR: initializing...");
+
+    if (!OpenHeadset())
+    {
+        // Steam Link and other SteamVR headsets: Windows' default may still be another runtime.
+        const std::wstring steamVR = RunningSteamVRRuntime();
+        if (steamVR.empty())
+            return false;
+        VR_LOG_INFO("OpenXR: the default runtime has no headset, but SteamVR is running. Trying SteamVR.");
+        CloseInstance();
+        SetEnvironmentVariableW(L"XR_RUNTIME_JSON", steamVR.c_str());   // this process only
+        if (!OpenHeadset())
+            return false;
+    }
 
     VR_XR_CHECK(p_xrGetSystemProperties(g_instance, g_systemId, &g_systemProps));
     VR_LOG_INFO("OpenXR: system \"%s\" (vendor 0x%X), max swapchain %ux%u, tracking: orientation %s, position %s",
@@ -977,6 +1090,7 @@ void LockEyeHeight(const char* why)
 }
 
 bool IsRunning()    { return g_sessionRunning; }
+bool IsSteamVR()    { return g_steamVR; }
 bool FrameBegun()   { return g_frameBegun; }
 bool ShouldRender() { return g_frameBegun && g_frameState.shouldRender == XR_TRUE; }
 long long DisplayTimeNs() { return g_frameBegun ? g_frameState.predictedDisplayTime : 0; }
@@ -988,7 +1102,10 @@ bool BeginFrame()
 
     XrFrameWaitInfo waitInfo = { XR_TYPE_FRAME_WAIT_INFO };
     g_frameState = XrFrameState{ XR_TYPE_FRAME_STATE };
+    const double waitFrom = NowMs();
     VR_XR_CHECK(p_xrWaitFrame(g_session, &waitInfo, &g_frameState));
+    g_paceBegun  = NowMs();
+    g_paceWaitMs = g_paceBegun - waitFrom;
 
     XrFrameBeginInfo beginInfo = { XR_TYPE_FRAME_BEGIN_INFO };
     VR_XR_CHECK(p_xrBeginFrame(g_session, &beginInfo));
@@ -996,6 +1113,7 @@ bool BeginFrame()
     g_frameBegun     = true;
     g_viewsValid     = false;
     g_eyeCaptured[0] = g_eyeCaptured[1] = false;
+    g_projectedFilm[0] = g_projectedFilm[1] = false;
     g_menuCaptured   = false;
     ++g_framesBegun;
 
@@ -1012,6 +1130,9 @@ bool BeginFrame()
         uint32_t located = 0;
         const XrResult result = p_xrLocateViews(g_session, &locateInfo, &viewState, 2, &located, g_views);
 
+        for (XrView& view : g_views)
+            view.pose.position.y -= HeldY();
+
         const XrViewStateFlags needed = XR_VIEW_STATE_ORIENTATION_VALID_BIT | XR_VIEW_STATE_POSITION_VALID_BIT;
         g_viewsValid = XR_SUCCEEDED(result) && located == 2 && (viewState.viewStateFlags & needed) == needed;
 
@@ -1026,7 +1147,18 @@ bool BeginFrame()
             info.poseInReferenceSpace.position.y    = lockY;
             XrSpace moved = XR_NULL_HANDLE;
             g_eyeLockPending = false;
-            if (XR_SUCCEEDED(p_xrCreateReferenceSpace(g_session, &info, &moved)))
+            if (g_steamVR)
+            {
+                for (XrView& view : g_views)
+                    view.pose.position.y -= eyeY;
+                if (g_menuPlaced)
+                    g_menuPose.position.y -= eyeY;
+                g_eyeLockY = lockY;
+                VR_LOG_INFO("Eye height locked %s: your eyes were %.1f cm %s the headset's tracking origin; "
+                            "that height is now the game's eye height (tracking space kept).", g_eyeLockWhy,
+                            std::fabs(lockY) * 100.0f, lockY >= 0.0f ? "above" : "below");
+            }
+            else if (XR_SUCCEEDED(p_xrCreateReferenceSpace(g_session, &info, &moved)))
             {
                 p_xrDestroySpace(g_localSpace);   // the last frame using it has ended
                 g_localSpace = moved;
@@ -1187,6 +1319,112 @@ bool CanCopyOnGpu()
     return g_gpuCaptureOk && !gpu_capture::Waiting() && GetConfig().gpuCapture && IsBgraFormat(g_swapchainFormat);
 }
 
+void SeparateEyes(const char* reason)
+{
+    if (!g_stereoImage.disabled)
+        VR_LOG_WARN("SteamVR stereo: %s. Using separate eye images until device reset.", reason);
+    g_stereoImage.disabled = true;
+}
+
+bool AcquireStereoImage(int eye, int32_t w, int32_t h)
+{
+    auto& s = g_stereoImage;
+    if (!g_steamVR || s.disabled || !GetConfig().enableStereo) return false;
+    if (eye == 1)
+        return s.held && s.written == 1 && s.chain.width == 2*w && s.chain.height == h;
+    if (eye != 0 || s.held) return false;
+    const auto limit = g_systemProps.graphicsProperties.maxSwapchainImageWidth;
+    if ((limit && 2u * w > limit) || !EnsureSwapchain(s.chain, 2*w, h, "combined stereo"))
+    {
+        SeparateEyes("the runtime did not accept the combined image size");
+        return false;
+    }
+    XrSwapchainImageAcquireInfo acquire = { XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO };
+    if (XR_FAILED(p_xrAcquireSwapchainImage(s.chain.handle, &acquire, &s.index)))
+    {
+        SeparateEyes("could not acquire a combined image");
+        return false;
+    }
+    XrSwapchainImageWaitInfo wait = { XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO };
+    wait.timeout = XR_INFINITE_DURATION;
+    if (p_xrWaitSwapchainImage(s.chain.handle, &wait) != XR_SUCCESS)
+    {
+        SeparateEyes("the combined image did not become available");
+        DestroySwapchain(s.chain);
+        return false;
+    }
+    s.held = true;
+    s.written = 0;
+    return true;
+}
+
+bool ReleaseStereoImage()
+{
+    auto& s = g_stereoImage;
+    if (!s.held) return true;
+    s.held = false;
+    s.written = 0;
+    XrSwapchainImageReleaseInfo release = { XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO };
+    if (XR_SUCCEEDED(p_xrReleaseSwapchainImage(s.chain.handle, &release))) return true;
+    SeparateEyes("could not release the combined image");
+    return false;
+}
+
+XrSwapchainSubImage EyeImage(int eye)
+{
+    const bool joined = g_stereoImage.held && g_stereoImage.written == 3;
+    const auto& chain = joined ? g_stereoImage.chain : g_swapchains[eye];
+    const int32_t width = joined ? chain.width/2 : chain.width;
+    return { chain.handle, { { joined ? eye*width : 0, 0 }, { width, chain.height } }, 0 };
+}
+
+// Put the same stationary cinema screen in each tracked eye. This keeps
+// SteamVR on one stereo projection throughout a film and the return to play.
+// Both poses are in the same seated space. EndFrame restores HeldY once.
+bool FilmScreenForEye(const XrPosef& panel, XrExtent2Df size, const XrView& eye,
+                      UINT width, UINT height, screen_overlay::FilmScreen& out)
+{
+    using namespace DirectX;
+    out = {};
+    const float left = std::tan(eye.fov.angleLeft), right = std::tan(eye.fov.angleRight);
+    const float down = std::tan(eye.fov.angleDown), up = std::tan(eye.fov.angleUp);
+    if (!(right > left && up > down && size.width > 0 && size.height > 0)) return false;
+    const auto rotation = [](XrQuaternionf q) { return XMVectorSet(q.x, q.y, q.z, q.w); };
+    const auto relative = XMVectorSet(panel.position.x - eye.pose.position.x, panel.position.y - eye.pose.position.y,
+                                      panel.position.z - eye.pose.position.z, 0);
+    struct Corner { float x, y, depth, u, v; } corners[4];
+    for (int i = 0; i < 4; ++i)
+    {
+        const float u = i == 1 || i == 2 ? 1.f : 0.f, v = i >= 2 ? 1.f : 0.f;
+        const auto offset = XMVectorSet((u - .5f) * size.width, (.5f - v) * size.height, 0, 0);
+        const auto toPoint = XMVectorAdd(relative, XMVector3Rotate(offset, rotation(panel.orientation)));
+        XMFLOAT3 p;
+        XMStoreFloat3(&p, XMVector3InverseRotate(toPoint, rotation(eye.pose.orientation)));
+        if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) return false;
+        corners[i] = { p.x, p.y, -p.z, u, v };
+    }
+    // Clip before dividing by depth, including when the player turns away.
+    auto emit = [&](Corner p) {
+        const float inv = 1.f / p.depth;
+        out.points[out.count++] = { (p.x * inv - left) / (right - left) * width - .5f,
+                                    (up - p.y * inv) / (up - down) * height - .5f, .5f, inv, p.u, p.v };
+    };
+    constexpr float nearPlane = .05f;
+    Corner a = corners[3];
+    for (const Corner& b : corners)
+    {
+        if ((a.depth >= nearPlane) != (b.depth >= nearPlane))
+        {
+            const float t = (nearPlane - a.depth) / (b.depth - a.depth);
+            emit({ a.x + t * (b.x - a.x), a.y + t * (b.y - a.y), nearPlane,
+                   a.u + t * (b.u - a.u), a.v + t * (b.v - a.v) });
+        }
+        if (b.depth >= nearPlane) emit(b);
+        a = b;
+    }
+    return true;
+}
+
 bool CaptureInto(IDirect3DDevice9* device, int target)
 {
     if (!ShouldRender() || target < 0 || target > kMenuTarget)
@@ -1218,14 +1456,69 @@ bool CaptureInto(IDirect3DDevice9* device, int target)
         return false;
     }
 
-    // Eyes go straight to the headset texture. The menu screen, and an eye with the
-    // skip prompt, are drawn on by the CPU, so they still use the read-back.
-    if (target != kMenuTarget && CanCopyOnGpu() && !movies::CinemaSkippable() &&
-        EnsureEyeSwapchains(static_cast<int32_t>(desc.Width), static_cast<int32_t>(desc.Height)) &&
-        CopyOnGpu(device, backBuffer, g_swapchains[target], target == 0 ? gpu_capture::Left : gpu_capture::Right))
+    g_screenWidth  = desc.Width;
+    g_screenHeight = desc.Height;
+
+    // Straight to the headset texture on the GPU, with the pointer or skip prompt drawn
+    // into the picture first. Read back only for VR SETTINGS (drawn by the CPU) and loading
+    // screens (presented by the game's background thread: no state changes from there).
+    const bool showSkip = target == kMenuTarget ? movies::IsSkippablePlaying() : movies::CinemaSkippable();
+    const bool showSettings = target == kMenuTarget && vr_settings::IsOpen();
+    const bool rescue = target != kMenuTarget && movies::CinemaRescue();
+    const bool showCursor = target == kMenuTarget && g_cursorVisible;
+    bool skipDrawn = false, cursorDrawn = false, fast = CanCopyOnGpu() && !showSettings &&
+        !(target == kMenuTarget && movies::IsLoadingScreen());
+    if (fast && showSkip)
     {
+        const movies::Rect r = movies::SkipButton();
+        fast = skipDrawn = screen_overlay::DrawPrompt(device, backBuffer, static_cast<int>(r.u1 * desc.Width),
+                                                      static_cast<int>(r.v0 * desc.Height),
+                                                      static_cast<int>(r.v1 * desc.Height), rescue, movies::SkipProgress());
+    }
+    if (fast && showCursor)
+        fast = cursorDrawn = screen_overlay::DrawCursor(device, backBuffer, g_cursorU, g_cursorV);
+    IDirect3DSurface9* source = backBuffer;
+    if (fast && g_steamVR && g_cinemaMode && !g_menuMode && target < 2 && g_viewsValid &&
+        !g_filmUnavailable && GetConfig().cutsceneDepth > 0.f && (target == 0 || g_projectedFilm[0]))
+    {
+        if (!g_menuPlaced) PlaceMenu(desc.Width, desc.Height);
+        screen_overlay::FilmScreen panel;
+        IDirect3DSurface9* projected = FilmScreenForEye(g_menuPose, g_menuSize, g_views[target], desc.Width, desc.Height, panel)
+            ? screen_overlay::ProjectFilm(device, backBuffer, panel) : nullptr;
+        if (projected)
+            source = projected;
+        else
+        {
+            g_filmUnavailable = true;
+            VR_LOG_WARN("SteamVR: could not project the film screen. Using the original film layers until device reset.");
+        }
+    }
+    // The menu shares the left eye's slot: never both in one frame, and always the same size.
+    const auto slot = target == 1 ? gpu_capture::Right : gpu_capture::Left;
+    bool copied = false;
+    if (fast && target < 2 && AcquireStereoImage(target, desc.Width, desc.Height))
+    {
+        auto& s = g_stereoImage;
+        copied = s.index < s.chain.images.size() &&
+                 gpu_capture::Copy(slot, device, source, g_d3d11, g_d3d11Context, s.chain.images[s.index].texture, true);
+        if (copied) s.written |= 1u << target;
+        else SeparateEyes("a combined eye copy failed");
+    }
+    else if (fast && (target == kMenuTarget ? EnsureSwapchain(g_menuSwapchain, desc.Width, desc.Height, "menu screen")
+                                            : EnsureEyeSwapchains(desc.Width, desc.Height)))
+        copied = CopyOnGpu(device, source, target == kMenuTarget ? g_menuSwapchain : g_swapchains[target], slot);
+    if (copied)
+    {
+        if (target < 2) g_projectedFilm[target] = source != backBuffer;
         backBuffer->Release();
-        g_eyeCaptured[target] = true;
+        if (target == kMenuTarget)
+        {
+            static bool logged = false;
+            if (!logged) { logged = true; VR_LOG_INFO("Capture: the menu screen is copied on the GPU."); }
+            g_menuCaptured = true;
+        }
+        else
+            g_eyeCaptured[target] = true;
         ++g_eyesCaptured;
         QueryPerformanceCounter(&end);
         QueryPerformanceFrequency(&frequency);
@@ -1274,15 +1567,13 @@ bool CaptureInto(IDirect3DDevice9* device, int target)
         return false;
 
     D3DLOCKED_RECT locked;
-    const bool showSkip = target == kMenuTarget ? movies::IsSkippablePlaying() : movies::CinemaSkippable();
-    const bool showSettings = target == kMenuTarget && vr_settings::IsOpen();
     if (FAILED(g_readback->LockRect(&locked, nullptr, (showSkip || showSettings) ? 0 : D3DLOCK_READONLY)))
     {
         if (!g_warnedCapture) { g_warnedCapture = true; VR_LOG_ERROR("Capture: LockRect failed."); }
         return false;
     }
-    if (showSkip)
-        DrawSkipButton(locked, desc.Width, desc.Height, target != kMenuTarget && movies::CinemaRescue());
+    if (showSkip && !skipDrawn)
+        DrawSkipButton(locked, desc.Width, desc.Height, rescue);
     if (showSettings)
         vr_settings::Draw(static_cast<uint8_t*>(locked.pBits), locked.Pitch, static_cast<int>(desc.Width), static_cast<int>(desc.Height));
 
@@ -1325,7 +1616,7 @@ bool CaptureInto(IDirect3DDevice9* device, int target)
                 g_d3d11Context->UpdateSubresource(texture, 0, nullptr, g_swizzle.data(),
                                                   static_cast<UINT>(rowBytes), 0);
             }
-            if (target == kMenuTarget && g_cursorVisible)
+            if (showCursor && !cursorDrawn)
                 DrawCursor(texture, locked, desc.Width, desc.Height);
             ok = true;
         }
@@ -1452,9 +1743,12 @@ void SetCinemaMode(bool cinema)
     if (cinema == g_cinemaMode)
         return;
     g_cinemaMode = cinema;
+    if (g_steamVR && !cinema) g_resumePending = true;
     if (cinema && !g_menuMode)
         g_menuPlaced = false;   // in front of the head, like a menu
 }
+
+StickPause g_stickPause;
 
 bool PollControllers(ControllerInput& out)
 {
@@ -1462,6 +1756,7 @@ bool PollControllers(ControllerInput& out)
     g_cursorVisible = false;
     if (!g_actionsReady || !g_frameBegun || g_sessionState != XR_SESSION_STATE_FOCUSED)
     {
+        g_stickPause.Lost();
         g_wasOnScreen = false;
         return false;
     }
@@ -1529,6 +1824,17 @@ bool PollControllers(ControllerInput& out)
         }
         s_bothWas = both;
     }
+    if (g_steamVR)
+    {
+        // In a film, both thumbsticks recentre the screen instead.
+        const auto stick = g_stickPause.Update(out.stickClick[0], !g_menuMode, g_cinemaMode && out.stickClick[1], GetTickCount64());
+        static bool s_pauseWas = false;
+        if (stick.pause && !s_pauseWas)
+            VR_LOG_INFO("Pause: left thumbstick held (SteamVR keeps the Menu button).");
+        s_pauseWas = stick.pause;
+        out.pause = out.pause || stick.pause;
+        out.stickClick[0] = stick.press;
+    }
 
     out.poseTimeNs=g_frameState.predictedDisplayTime;
     for (int hand = 0; hand < 2; ++hand)
@@ -1542,7 +1848,7 @@ bool PollControllers(ControllerInput& out)
             continue;
         out.positionValid[hand] = true;
         out.handPosition[hand][0] = location.pose.position.x;
-        out.handPosition[hand][1] = location.pose.position.y;
+        out.handPosition[hand][1] = location.pose.position.y - HeldY();
         out.handPosition[hand][2] = location.pose.position.z;
         if (!(location.locationFlags & XR_SPACE_LOCATION_ORIENTATION_VALID_BIT))
             continue;
@@ -1644,8 +1950,8 @@ bool PollControllers(ControllerInput& out)
 
 void GetScreenSize(unsigned& width, unsigned& height)
 {
-    width  = g_readbackWidth;
-    height = g_readbackHeight;
+    width  = g_screenWidth;
+    height = g_screenHeight;
 }
 
 void PulseHand(int hand, float amplitude, float seconds)
@@ -1677,14 +1983,27 @@ void EndFrame()
 
     // A cut can land between the two retail frames. In that case use
     // the one valid shot for both eyes for this display interval only.
+    const bool joined = g_stereoImage.held && g_stereoImage.written == 3;
+    if (g_stereoImage.held && !joined)
+    {
+        // A cut, load or fallback interrupted this pair. Never reuse an older half.
+        g_eyeCaptured[0] = g_eyeCaptured[1] = false;
+        static bool logged = false;
+        if (!logged) VR_LOG_INFO("SteamVR stereo: discarded an interrupted pair before submission.");
+        logged = true;
+    }
     const bool filmReady = g_cinemaMode && !g_menuMode && ShouldRender() && (g_eyeCaptured[0] || g_eyeCaptured[1]);
 
     if (g_menuMode && g_menuCaptured && ShouldRender() && !g_menuPlaced && g_viewsValid)
         PlaceMenu(g_menuSwapchain.width, g_menuSwapchain.height);
     else if (filmReady && !g_menuPlaced && g_viewsValid)
-        PlaceMenu(g_swapchains[0].width, g_swapchains[0].height);
+        PlaceMenu(EyeImage(0).imageRect.extent.width, EyeImage(0).imageRect.extent.height);
 
-    if (filmReady && g_menuPlaced)
+    // An interrupted projected pair cannot be reused as a flat quad or
+    // combined with an unprojected fallback eye. Wait for a complete pair.
+    const bool projected = g_projectedFilm[0] || g_projectedFilm[1];
+    const bool pairedFilm = filmReady && g_projectedFilm[0] && g_projectedFilm[1];
+    if (filmReady && g_menuPlaced && !projected)
     {
         const bool paired = g_eyeCaptured[0] && g_eyeCaptured[1] && GetConfig().cutsceneDepth > 0.f;
         const int first = g_eyeCaptured[0] ? 0 : 1;
@@ -1699,11 +2018,8 @@ void EndFrame()
             film[eye].space                     = g_localSpace;
             film[eye].eyeVisibility             = !paired ? XR_EYE_VISIBILITY_BOTH :
                                                    eye == 0 ? XR_EYE_VISIBILITY_LEFT : XR_EYE_VISIBILITY_RIGHT;
-            film[eye].subImage.swapchain        = g_swapchains[eye].handle;
-            film[eye].subImage.imageRect.offset = { 0, 0 };
-            film[eye].subImage.imageRect.extent = { g_swapchains[eye].width, g_swapchains[eye].height };
-            film[eye].subImage.imageArrayIndex  = 0;
-            film[eye].pose                      = g_menuPose;
+            film[eye].subImage                  = EyeImage(eye);
+            film[eye].pose                      = Handed(g_menuPose);
             film[eye].size                      = g_menuSize;
             layers[layerCount++] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&film[eye]);
             if (!paired) break;
@@ -1718,25 +2034,31 @@ void EndFrame()
         quad.subImage.imageRect.offset = { 0, 0 };
         quad.subImage.imageRect.extent = { g_menuSwapchain.width, g_menuSwapchain.height };
         quad.subImage.imageArrayIndex  = 0;
-        quad.pose                      = g_menuPose;
+        quad.pose                      = Handed(g_menuPose);
         quad.size                      = g_menuSize;
         layers[0]  = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&quad);
         layerCount = 1;
     }
-    else if (!g_menuMode && !g_cinemaMode && ShouldRender() && g_viewsValid && g_eyeCaptured[0] && g_eyeCaptured[1])
+    else if (!g_menuMode && (pairedFilm || (!g_cinemaMode && !projected)) &&
+             ShouldRender() && g_viewsValid && g_eyeCaptured[0] && g_eyeCaptured[1])
     {
         for (int eye = 0; eye < 2; ++eye)
         {
             // Pose/FOV are exactly the ones the eye was rendered with.
             projectionViews[eye].pose                            = g_views[eye].pose;
             float rendered[3];
-            if (stereo::RenderEyePosition(eye, rendered))
+            if (!pairedFilm && stereo::RenderEyePosition(eye, rendered))
                 projectionViews[eye].pose.position = {rendered[0], rendered[1], rendered[2]};
+            projectionViews[eye].pose = Handed(projectionViews[eye].pose);
             projectionViews[eye].fov                             = g_views[eye].fov;
-            projectionViews[eye].subImage.swapchain              = g_swapchains[eye].handle;
-            projectionViews[eye].subImage.imageRect.offset       = { 0, 0 };
-            projectionViews[eye].subImage.imageRect.extent       = { g_swapchains[eye].width, g_swapchains[eye].height };
-            projectionViews[eye].subImage.imageArrayIndex        = 0;
+            projectionViews[eye].subImage                        = EyeImage(eye);
+        }
+        {
+            const XrPosef &a = projectionViews[0].pose, &b = projectionViews[1].pose;
+            const float pa[] = { a.position.x, a.position.y, a.position.z }, pb[] = { b.position.x, b.position.y, b.position.z };
+            const float qa[] = { a.orientation.x, a.orientation.y, a.orientation.z, a.orientation.w };
+            const float qb[] = { b.orientation.x, b.orientation.y, b.orientation.z, b.orientation.w };
+            g_eyePair.Add(pa, qa, pb, qb);
         }
         layer.space     = g_localSpace;
         layer.viewCount = 2;
@@ -1748,7 +2070,7 @@ void EndFrame()
         // the right wrist (the palm side of the forearm, read with the hand turned up).
         const Config& config = GetConfig();
         const bool wrist = config.hudPosition == 1 && g_aimSpaces[1] != XR_NULL_HANDLE;
-        if (g_hudReady && GetTickCount() - g_hudTick < 300 && g_hudSwapchain.handle != XR_NULL_HANDLE &&
+        if (!pairedFilm && g_hudReady && GetTickCount() - g_hudTick < 300 && g_hudSwapchain.handle != XR_NULL_HANDLE &&
             (wrist || g_viewSpace != XR_NULL_HANDLE))
         {
             const float aspect = static_cast<float>(g_hudSwapchain.height) / static_cast<float>(g_hudSwapchain.width);
@@ -1821,11 +2143,52 @@ void EndFrame()
     endInfo.layerCount           = layerCount;
     endInfo.layers               = layerCount ? layers : nullptr;
 
+    const double drawn = NowMs();
+    // SteamVR composes in another process. The right eye is copied last, so with a busy
+    // graphics card it could be read while it still held an older picture.
+    bool finishedEyes = true;
+    if (g_steamVR && (layerCount || g_stereoImage.held) && GetConfig().steamVRFinishEyes)
+    {
+        LARGE_INTEGER from, to, frequency;
+        QueryPerformanceCounter(&from);
+        finishedEyes = gpu_capture::Finish(8);
+        if (!finishedEyes)
+            ++g_finishLate;
+        QueryPerformanceCounter(&to);
+        QueryPerformanceFrequency(&frequency);
+        const double ms = 1000.0 * static_cast<double>(to.QuadPart - from.QuadPart) / static_cast<double>(frequency.QuadPart);
+        g_finishMsTotal += ms;
+        g_finishMsWorst = (std::max)(g_finishMsWorst, ms);
+        ++g_finishWaits;
+    }
+
+    if (!ReleaseStereoImage() || (joined && !finishedEyes))
+    {
+        static bool warned = false;
+        if (!warned) VR_LOG_WARN("SteamVR stereo: skipped a late or unreleased image to keep the eyes together.");
+        warned = true;
+        layerCount = endInfo.layerCount = 0;
+        endInfo.layers = nullptr;
+    }
+    const double finished = NowMs();
     const XrResult result = p_xrEndFrame(g_session, &endInfo);
     g_frameBegun = false;
+    if (layerCount && !g_menuMode)
+    {
+        const double parts[] = { g_paceWaitMs, drawn - g_paceBegun, finished - drawn, NowMs() - finished };
+        pacing::Part slowest;
+        const unsigned skipped = g_pacing.Frame(parts, g_frameState.predictedDisplayTime, g_frameState.predictedDisplayPeriod, slowest);
+        if (skipped && g_hitchesLogged < 150)
+        {
+            ++g_hitchesLogged;
+            VR_LOG_INFO("Hitch: %u headset frame(s) missed, mostly %s | wait %.1f, both eyes %.1f, pictures %.1f, hand-over %.1f ms.",
+                        skipped, pacing::kPartNames[slowest], parts[0], parts[1], parts[2], parts[3]);
+        }
+    }
 
     if (XR_FAILED(result))
     {
+        if (joined) SeparateEyes("the runtime rejected the combined frame");
         if (!g_warnedEndFrame)
         {
             g_warnedEndFrame = true;
@@ -1836,6 +2199,29 @@ void EndFrame()
 
     if (layerCount)
     {
+        if (joined && layer.viewCount == 2)
+        {
+            static bool logged = false;
+            if (!logged || g_resumePending)
+                VR_LOG_INFO("SteamVR stereo: both eyes in one %dx%d image, one release per pair.",
+                            g_stereoImage.chain.width, g_stereoImage.chain.height);
+            logged = true;
+        }
+        if (pairedFilm && layer.viewCount == 2)
+        {
+            static bool logged = false;
+            if (!logged) VR_LOG_INFO("SteamVR film: screen drawn inside both eyes, one stereo projection (%dx%d per eye).",
+                                     projectionViews[0].subImage.imageRect.extent.width, projectionViews[0].subImage.imageRect.extent.height);
+            logged = true;
+        }
+        if (g_resumePending && !g_cinemaMode && layer.viewCount == 2)
+        {
+            g_resumePending = false;
+            const auto& a = projectionViews[0].pose.position;
+            const auto& b = projectionViews[1].pose.position;
+            VR_LOG_INFO("SteamVR after film: both gameplay eyes submitted together, %.1f mm apart, %.2f ms display period.",
+                        1000.0 * std::hypot(a.x-b.x, a.y-b.y, a.z-b.z), g_frameState.predictedDisplayPeriod * 1.e-6);
+        }
         ++g_framesSubmitted;
         if (!g_loggedFirstSubmit)
         {
@@ -1845,7 +2231,8 @@ void EndFrame()
                             g_menuSwapchain.width, g_menuSwapchain.height);
             else
                 VR_LOG_INFO("OpenXR: first stereo frame submitted to the headset (%dx%d per eye).",
-                            g_swapchains[0].width, g_swapchains[0].height);
+                            joined ? g_stereoImage.chain.width / 2 : g_swapchains[0].width,
+                            joined ? g_stereoImage.chain.height : g_swapchains[0].height);
         }
     }
     else
@@ -1857,6 +2244,14 @@ void EndFrame()
 void OnDeviceReset()
 {
     gpu_capture::Reset();   // before the back buffers it reads are released
+    if (g_stereoImage.held)
+    {
+        ReleaseStereoImage();
+        g_eyeCaptured[0] = g_eyeCaptured[1] = false;
+    }
+    g_stereoImage.disabled = false;
+    screen_overlay::OnDeviceReset();
+    g_filmUnavailable = false;
     g_gpuCaptureOk = true;
     if (g_readback)
     {
@@ -1872,6 +2267,32 @@ void LogStats()
                 g_sessionRunning ? "running" : "not running", SessionStateName(g_sessionState),
                 g_framesBegun, g_framesSubmitted, g_framesEmpty, g_eyesCaptured, averageMs, g_captureOnGpu, g_captureSamples);
     g_captureMsTotal = 0.0;
+    if (g_finishWaits)
+        VR_LOG_INFO("SteamVR: waited for finished eye pictures %.2f ms on average, %.2f ms at most, %lu of %lu frames still unfinished.",
+                    g_finishMsTotal / g_finishWaits, g_finishMsWorst, g_finishLate, g_finishWaits);
+    g_finishMsTotal = g_finishMsWorst = 0.0;
+    g_finishWaits = g_finishLate = 0;
+    if (g_pacing.frames)
+    {
+        const auto& p = g_pacing;
+        const double n = p.frames;
+        if (g_steamVR && p.intervals)
+            VR_LOG_INFO("SteamVR timing: %.1f submitted frames/s on the headset clock, %.1f requested by SteamVR.",
+                        p.PairsPerSecond(), p.RequestedRate());
+        VR_LOG_INFO("Frame pacing: %u headset frames missed in %u hitches over %u frames (wait %u, game %u, pictures %u, hand-over %u) | "
+                    "average / worst ms: wait %.1f / %.1f, both eyes %.1f / %.1f, pictures %.1f / %.1f, hand-over %.1f / %.1f",
+                    p.missed, p.gaps, p.frames, p.blamed[0], p.blamed[1], p.blamed[2], p.blamed[3],
+                    p.total[0] / n, p.worst[0], p.total[1] / n, p.worst[1], p.total[2] / n, p.worst[2], p.total[3] / n, p.worst[3]);
+        g_pacing.Clear();
+    }
+    if (g_eyePair.frames)
+    {
+        const auto& e = g_eyePair;
+        VR_LOG_INFO("Eyes handed over: %u pairs | right eye beside the left %.2f to %.2f mm, higher %.2f to %.2f mm, "
+                    "back %.2f to %.2f mm, turned %.3f to %.3f deg",
+                    e.frames, e.across.low, e.across.high, e.up.low, e.up.high, e.ahead.low, e.ahead.high, e.turned.low, e.turned.high);
+        g_eyePair = {};
+    }
     g_captureOnGpu   = 0;
     g_captureSamples = 0;
 }

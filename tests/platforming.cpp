@@ -30,7 +30,24 @@ int main()
         j.Step(1100,0,false,false,300);          // in the air
         CHECK(j.Step(1200,1199,false,false,-200)==Act::None);
         CHECK(j.Step(1350,1199,true,false,0)==Act::Buffered);
-        CHECK(j.Step(1360,1199,true,false,0)==Act::None);
+        CHECK(j.Step(1360,1199,false,false,530)==Act::None);
+    }
+    // A jump cancelled at once is launched again, at most twice. A real landing is not.
+    {
+        Jumper j;
+        j.Step(1000,0,true,false,0);
+        CHECK(j.Step(1011,1001,false,true,500)==Act::Native);
+        CHECK(j.Step(1022,1001,true,false,0)==Act::Retried);
+        CHECK(j.Step(1033,1001,false,false,530)==Act::None);
+        CHECK(j.Step(1044,1001,true,false,0)==Act::Retried);
+        CHECK(j.Step(1055,1001,true,false,0)==Act::None);
+        CHECK(j.Step(1066,1001,true,false,0)==Act::None);
+        Jumper k;
+        k.Step(1000,0,true,false,0);
+        CHECK(k.Step(1011,1001,false,true,500)==Act::Native);
+        CHECK(k.Step(1022,1001,false,false,520)==Act::None);
+        CHECK(k.Step(2100,1001,true,false,0)==Act::None);
+        CHECK(k.Step(2200,2199,false,true,500)==Act::Native);   // the next jump works as before
     }
     // ... but not when it lands too late (over 200 ms).
     {

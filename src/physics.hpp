@@ -11,7 +11,7 @@
 // The player's character_physics is found in memory (its constructor defaults
 // are a recognisable run of floats: ground tolerance, 50, 980, gravity) and,
 // only while the body is in the air and still rising, its ground tolerance is
-// set to 0. At the top of the jump the game's value is put back, so landing
+// set below zero. At the top of the jump the game's value is put back, so landing
 // works as before. The game's real jump then happens: you can jump onto things.
 namespace vr::physics {
 

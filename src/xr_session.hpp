@@ -36,6 +36,7 @@ void EndFrame();   // xrEndFrame: menu quad in menu mode, else a projection laye
 // (MenuDistance / MenuAngleBelow / MenuTextHeight in vr_mod.ini).
 void SetMenuMode(bool menu);
 bool IsMenuMode();
+bool IsSteamVR();   // the runtime is SteamVR (Steam Link and its headsets)
 void ReplaceMenu();   // place the menu screen again (its distance changed)
 // HUD panel (hud_panel.cpp): true while the stereo scene is shown, so the HUD goes on its panel.
 bool HudPanelActive();

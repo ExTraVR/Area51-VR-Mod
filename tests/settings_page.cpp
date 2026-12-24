@@ -19,7 +19,8 @@ int PitchGunIndex(const char*) { return -1; }
 namespace gamestate { bool Valid() { return false; } const char* CurrentWeaponType() { return ""; } }
 namespace comfort { float ReadResolutionScale() { return 1; } bool WriteResolutionScale(float) { ++saves; return true; } }
 namespace vr_menu { void PlayMenuSound(const char*) {} }
-namespace xr { bool IsMenuMode() { return true; } void PulseClick() {} void LockEyeHeight(const char*) {} }
+static bool steamVr = false;
+namespace xr { bool IsSteamVR() { return steamVr; } bool IsMenuMode() { return true; } void PulseClick() {} void LockEyeHeight(const char*) {} }
 }
 using namespace vr;
 using namespace vr::vr_settings;
@@ -90,7 +91,8 @@ int main(int argc, char** argv)
         for (int y = 0; y < bh; ++y) memcpy(&back[size_t(d.dsBm.bmWidthBytes) * y], static_cast<uint8_t*>(d.dsBm.bmBits) + size_t(d.dsBm.bmWidthBytes) * (d.dsBmih.biHeight > 0 ? bh - 1 - y : y), d.dsBm.bmWidthBytes);
     }
     int failed = 0;
-    for (const auto& size : sizes) for (int tab = 0; tab < kTabCount; ++tab) {
+    for (const bool steam : { true, false }) for (const auto& size : sizes) for (int tab = 0; tab < kTabCount; ++tab) {
+        steamVr = steam;
         const int w = size[0], h = size[1];
         std::vector<uint8_t> image(size_t(w) * h * 4, 0);
         const bool picture = argc > 2 && w == 3840;

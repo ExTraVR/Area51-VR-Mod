@@ -20,7 +20,7 @@ namespace vr::platform {
 
 constexpr unsigned kFall=0x34, kJumpFlag=0x38, kFling=0x3C, kTracking=0x40,
                    kUseGravity=0x44, kLocoGravity=0x48, kVelocity=0x60, kFeet=0x70,
-                   kSteepest=0x94;
+                   kGravity=0x8C, kSteepest=0x94;
 constexpr float kRetailSteepest=.5f;     // 60 degrees
 constexpr float kCavesSteepest=.34f;     // 70 degrees: most of a round pipe top and box bevels hold
 constexpr float kJumpScale=1.08f;        // 500 -> 540 cm/s: about 125 -> 146 cm
@@ -36,16 +36,22 @@ inline bool InClimb(const float feet[3])
            feet[1]>-6325.f && feet[1]<-4800.f;
 }
 
-enum class Act { None, Native, Buffered, Coyote };
+enum class Act { None, Native, Buffered, Coyote, Retried };
 
 // One step per movement tick. `pressAt` is the latest A press (ms clock, 0 = none).
 struct Jumper
 {
     static constexpr unsigned kBufferMs=200, kCoyoteMs=150;
+    // A real jump lasts about a second. Back on the ground this soon, a bump against
+    // something cancelled it (HandleMove recomputes the velocity): launch it again.
+    static constexpr unsigned kDiedMs=100;
+    static constexpr int kMaxRetries=2;
     unsigned seenPress=0;      // press already handled or dropped
     unsigned groundAt=0;       // last tick on the ground
     bool everGrounded=false, jumped=false;
     bool pending=false;
+    unsigned launchAt=0;       // when the current jump left the ground
+    int retries=0;
     float takeoff=500.f*kJumpScale;
 
     Act Step(unsigned now,unsigned pressAt,bool onGround,bool jumpFlag,float vy)
@@ -61,14 +67,20 @@ struct Jumper
             const bool fresh=!jumped;
             jumped=true;
             pending=false;
+            if (fresh) { launchAt=now; retries=0; }
             return fresh ? Act::Native : Act::None;
+        }
+        if (onGround && jumped && !pending && retries<kMaxRetries && now-launchAt<=kDiedMs) {
+            ++retries;
+            launchAt=now;
+            return Act::Retried;
         }
         if (onGround) { groundAt=now; everGrounded=true; jumped=false; }
         if (!pending) return Act::None;
         if (now-seenPress>kBufferMs) { pending=false; return Act::None; }
-        if (onGround) { pending=false; jumped=true; return Act::Buffered; }
+        if (onGround) { pending=false; jumped=true; launchAt=now; retries=0; return Act::Buffered; }
         if (!jumped && everGrounded && now-groundAt<=kCoyoteMs && vy<=50.f) {
-            pending=false; jumped=true; return Act::Coyote;
+            pending=false; jumped=true; launchAt=now; retries=0; return Act::Coyote;
         }
         return Act::None;
     }

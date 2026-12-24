@@ -7,18 +7,21 @@
        (your everyday build folder and the installed game are not touched).
     2. Fills Release_Package\ with exactly the files in $Names.
     3. Checks them: 32-bit, no Visual Studio runtime, no private paths, nothing extra.
-    4. Writes Area51_PCVR_Mod_v<version>.zip, for players to copy into their game folder.
+    4. Writes Area51_PCVR_Mod_v<version>.zip, with the installer, and
+       Area51_PCVR_Mod_v<version>_Manual.zip, the same mod to copy in by hand.
     Nothing is uploaded.
 
 .EXAMPLE
     .\package_release.ps1
-    .\package_release.ps1 -Version 0.9.1
+    .\package_release.ps1 -Version 0.9.12
 #>
 [CmdletBinding()]
 param(
     # Shown in the menu and the zip's name. 0.x versions are called beta. The project's own version is not changed.
     [ValidatePattern('^\d{1,3}\.\d{1,3}\.\d{1,3}$')]
-    [string]$Version = '0.9.0'
+    [string]$Version = '0.9.11',
+    # Build just a test installer, keeping the public builds and staging folder intact.
+    [switch]$SteamLinkTest
 )
 
 Set-StrictMode -Version 2
@@ -30,10 +33,18 @@ $StageDir  = Join-Path $Root 'Release_Package'
 $Label     = if ($Version -like '0.*') { "beta v$Version" } else { "v$Version" }
 $ZipName   = "Area51_PCVR_Mod_v$Version.zip"
 $ZipPath   = Join-Path $Root $ZipName
+$ManualZipPath = Join-Path $Root "Area51_PCVR_Mod_v${Version}_Manual.zip"
+if ($SteamLinkTest) {
+    $BuildDir = Join-Path $Root 'build\package-steamlink'
+    $StageDir = Join-Path $BuildDir 'Test_Package'
+    $ZipPath = Join-Path $Root "Area51_PCVR_Mod_v${Version}_SteamLink_Test.zip"
+    if (Test-Path -LiteralPath $ZipPath) { throw "Test installer already exists: $ZipPath" }
+}
 $Utf8      = New-Object Text.UTF8Encoding($false)
 
 # The whole package. Anything not listed here can never get in.
-$Names = @('d3d9.dll', 'd3d9_dxvk.dll', 'openxr_loader.dll', 'vr_mod.ini', 'dxvk.conf', 'README.txt', 'THIRD-PARTY-NOTICES.txt', 'DXVK-LICENSE.txt',
+$Names = @('Install Area 51 VR.cmd', 'Setup\setup.ps1', 'd3d9.dll', 'd3d9_dxvk.dll', 'openxr_loader.dll', 'vr_mod.ini', 'dxvk.conf', 'dxwrapper.ini', 'README.txt', 'THIRD-PARTY-NOTICES.txt', 'DXVK-LICENSE.txt',
+    'vr_mod_pistol_hands.ini', 'vr_mod_shotgun_hands.ini', 'vr_mod_dual_shotgun_hands.ini', 'vr_mod_body.ini', 'vr_mod_gun.ini', 'vr_mod_meshes.ini', 'vr_scanner_anchor.txt',
     'VR_Levels\Install VR levels.cmd', 'VR_Levels\Undo VR levels.cmd', 'VR_Levels\patcher.ps1', 'VR_Levels\changes.dat')
 
 # DXVK, unchanged from its official release: the 32-bit d3d9.dll, shipped as d3d9_dxvk.dll.
@@ -113,12 +124,14 @@ if (Test-Path -LiteralPath $StageDir) {
 New-Item -ItemType Directory -Path $StageDir | Out-Null
 
 Copy-Item -LiteralPath (Join-Path $bin 'd3d9.dll'), (Join-Path $bin 'openxr_loader.dll') -Destination $StageDir
-Copy-Item -LiteralPath (Join-Path $Root 'config\vr_mod.ini'), (Join-Path $Root 'package\dxvk.conf') -Destination $StageDir
+Copy-Item -LiteralPath (Join-Path $Root 'config\vr_mod.ini'), (Join-Path $Root 'package\dxvk.conf'), (Join-Path $Root 'package\dxwrapper.ini') -Destination $StageDir
+# Hand and gun poses the mod learned in play, so a new player has hands before the first gun.
+Copy-Item -Path (Join-Path $Root 'package\poses\*') -Destination $StageDir
 
-# The optional level patcher. It has no game data: changes.dat points into the player's own files
+# The installer, and the optional level patcher. The patcher has no game data: changes.dat points into the player's own files
 # (package\make-level-changes.mjs writes it).
-New-Item -ItemType Directory -Path (Join-Path $StageDir 'VR_Levels') | Out-Null
-foreach ($name in $Names | Where-Object { $_ -like 'VR_Levels\*' }) {
+New-Item -ItemType Directory -Path (Join-Path $StageDir 'VR_Levels'), (Join-Path $StageDir 'Setup') | Out-Null
+foreach ($name in $Names | Where-Object { $_ -like 'VR_Levels\*' -or $_ -like 'Setup\*' -or $_ -like 'Install*' }) {
     $text = [IO.File]::ReadAllText((Join-Path $Root "package\$name")) -replace "`r?`n", "`r`n"
     [IO.File]::WriteAllText((Join-Path $StageDir $name), $text, $Utf8)
 }
@@ -161,26 +174,43 @@ foreach ($name in $Names | Where-Object { $_ -notlike '*.dll' }) {
 # ---- 4. Zip --------------------------------------------------------------------
 Add-Type -AssemblyName System.IO.Compression
 Add-Type -AssemblyName System.IO.Compression.FileSystem
-if (Test-Path -LiteralPath $ZipPath) { Remove-Item -LiteralPath $ZipPath -Force }
-$zip = [IO.Compression.ZipFile]::Open($ZipPath, 'Create')
-try {
-    foreach ($name in $Names) {
-        [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, (Join-Path $StageDir $name), $name.Replace('\', '/'), 'Optimal')
-    }
-} finally { $zip.Dispose() }
+# Writes a zip from name -> source file, then reads it back: same files, same contents.
+function Write-Zip([string]$Path, $Files) {
+    if (Test-Path -LiteralPath $Path) { Remove-Item -LiteralPath $Path -Force }
+    $zip = [IO.Compression.ZipFile]::Open($Path, 'Create')
+    try {
+        foreach ($name in $Files.Keys) { [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, $Files[$name], $name.Replace('\', '/'), 'Optimal') }
+    } finally { $zip.Dispose() }
+    $zip = [IO.Compression.ZipFile]::OpenRead($Path)
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try {
+        if ($zip.Entries.Count -ne $Files.Count) { throw 'The zip has the wrong number of files.' }
+        foreach ($name in $Files.Keys) {
+            $stream = $zip.GetEntry($name.Replace('\', '/')).Open()
+            try { $hash = [BitConverter]::ToString($sha.ComputeHash($stream)).Replace('-', '').ToLowerInvariant() } finally { $stream.Dispose() }
+            if ($hash -ne (Get-Sha256 $Files[$name])) { throw "$name is damaged in the zip." }
+        }
+    } finally { $zip.Dispose(); $sha.Dispose() }
+    Write-Host "Done: $Path" -ForegroundColor Green
+    Write-Host "SHA-256: $(Get-Sha256 $Path)"
+}
 
-# Read the finished zip back: same files, same contents.
-$zip = [IO.Compression.ZipFile]::OpenRead($ZipPath)
-$sha = [Security.Cryptography.SHA256]::Create()
-try {
-    if ($zip.Entries.Count -ne $Names.Count) { throw 'The zip has the wrong number of files.' }
-    foreach ($name in $Names) {
-        $stream = $zip.GetEntry($name.Replace('\', '/')).Open()
-        try { $hash = [BitConverter]::ToString($sha.ComputeHash($stream)).Replace('-', '').ToLowerInvariant() } finally { $stream.Dispose() }
-        if ($hash -ne (Get-Sha256 (Join-Path $StageDir $name))) { throw "$name is damaged in the zip." }
-    }
-} finally { $zip.Dispose(); $sha.Dispose() }
+$easy = [ordered]@{}; $manual = [ordered]@{}
+foreach ($name in $Names) {
+    $easy[$name] = Join-Path $StageDir $name
+    if ($name -notlike 'Setup\*' -and $name -ne 'Install Area 51 VR.cmd' -and $name -ne 'README.txt') { $manual[$name] = $easy[$name] }
+}
+# The manual zip goes straight into the game folder, where README.txt would replace the game's own.
+# PLAY and CONTROLS come from README.txt, so the two can't differ.
+$from = $readme.IndexOf("PLAY`r`n----"); $to = $readme.IndexOf("PROBLEMS`r`n----")
+if ($from -lt 0 -or $to -lt $from) { throw 'README.txt has no PLAY to PROBLEMS part.' }
+$text = [IO.File]::ReadAllText((Join-Path $Root 'package\README-manual.txt')) -replace "`r?`n", "`r`n"
+$text = $text.Replace('{{LABEL}}', $Label).Replace('{{VERSION}}', $Version).Replace("{{SHARED}}`r`n", $readme.Substring($from, $to - $from))
+if ($text.Contains('{{')) { throw 'README-manual.txt has a placeholder left.' }
+$manualReadme = Join-Path $BuildDir 'VR README.txt'
+[IO.File]::WriteAllText($manualReadme, $text, $Utf8)
+$manual['VR README.txt'] = $manualReadme
 
-Write-Host "Done: $ZipPath" -ForegroundColor Green
-Write-Host "SHA-256: $(Get-Sha256 $ZipPath)"
+Write-Zip $ZipPath $easy
+if (-not $SteamLinkTest) { Write-Zip $ManualZipPath $manual }
 $Names | ForEach-Object { '{0,-34}{1,10:N0} bytes' -f $_, (Get-Item -LiteralPath (Join-Path $StageDir $_)).Length } | Write-Host

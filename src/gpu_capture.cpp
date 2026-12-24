@@ -194,7 +194,8 @@ struct Bridge {
         return true;
     }
 
-    bool Transfer(Slot& slot,IDirect3DSurface9* source,ID3D11Texture2D* destination,UINT w,UINT h) {
+    bool Transfer(Slot& slot,IDirect3DSurface9* source,ID3D11Texture2D* destination,UINT w,UINT h,
+                  bool sideBySide,UINT x) {
         ComPtr<InteropTexture> interop;
         VkImage src{};
         VkImageLayout layout{};
@@ -269,7 +270,10 @@ struct Bridge {
         if (result!=VK_SUCCESS) return Fail("Vulkan copy submission");
         slot.pending=true;
         if (FAILED(context->Wait(slot.timeline.Get(),ready))) return Fail("D3D11 producer wait");
-        context->CopyResource(destination,slot.texture.Get());
+        if (sideBySide)
+            context->CopySubresourceRegion(destination,0,x,0,0,slot.texture.Get(),0,nullptr);
+        else
+            context->CopyResource(destination,slot.texture.Get());
         if (FAILED(context->Signal(slot.timeline.Get(),ready+1))) return Fail("D3D11 consumer signal");
         context->Flush();
         slot.consumed=ready+1;
@@ -315,28 +319,51 @@ void Reset() {
     retries=0; retryAt=0;
 }
 
+bool Finish(unsigned ms) {
+    static const HANDLE event=CreateEventW(nullptr,FALSE,FALSE,nullptr);
+    // Not GetTickCount64: it moves in steps of about 16 ms, so an 8 ms wait could end at
+    // once (user, Dec 23, Steam Link: up to 5% of right eyes were still unfinished).
+    LARGE_INTEGER frequency,start,now;
+    QueryPerformanceFrequency(&frequency);
+    QueryPerformanceCounter(&start);
+    for (auto& s:bridge.slots) {
+        if (!s.timeline || !s.consumed) continue;
+        while (s.timeline->GetCompletedValue()<s.consumed) {
+            QueryPerformanceCounter(&now);
+            const LONGLONG spent=(now.QuadPart-start.QuadPart)*1000/frequency.QuadPart;
+            if (spent>=static_cast<LONGLONG>(ms) || !event ||
+                FAILED(s.timeline->SetEventOnCompletion(s.consumed,event))) return false;
+            // An earlier wait can still set the event, and a wait can end early: the loop
+            // always checks the value and the time again.
+            WaitForSingleObject(event,static_cast<DWORD>(ms-spent));
+        }
+    }
+    return true;
+}
+
 bool Waiting() {
     return !bridge.disabled && retryAt && GetTickCount64()<retryAt;
 }
 
 bool Copy(Target target,IDirect3DDevice9* device,IDirect3DSurface9* source,
-          ID3D11Device* xrDevice,ID3D11DeviceContext* context,ID3D11Texture2D* destination) {
+          ID3D11Device* xrDevice,ID3D11DeviceContext* context,ID3D11Texture2D* destination,bool sideBySide) {
     if (bridge.disabled || Waiting() || !device || !source || !xrDevice || !context || !destination ||
         unsigned(target)>=Count) return false;
     D3D11_TEXTURE2D_DESC dst{};
     destination->GetDesc(&dst);
     D3DSURFACE_DESC src{};
-    if (FAILED(source->GetDesc(&src)) || src.Width!=dst.Width || src.Height!=dst.Height ||
+    if (FAILED(source->GetDesc(&src)) || (sideBySide && target!=Left && target!=Right) ||
+        src.Width*(sideBySide?2u:1u)!=dst.Width || src.Height!=dst.Height ||
         (src.Format!=D3DFMT_A8R8G8B8 && src.Format!=D3DFMT_X8R8G8B8) ||
         src.MultiSampleType!=D3DMULTISAMPLE_NONE || dst.MipLevels!=1 || dst.ArraySize!=1 ||
         dst.SampleDesc.Count!=1 || (dst.Format!=DXGI_FORMAT_B8G8R8A8_UNORM &&
         dst.Format!=DXGI_FORMAT_B8G8R8A8_UNORM_SRGB && dst.Format!=DXGI_FORMAT_B8G8R8A8_TYPELESS)) return false;
     auto& slot=bridge.slots[target];
     if ((bridge.owner && (bridge.owner!=device || bridge.xr!=xrDevice)) ||
-        (slot.width && (slot.width!=dst.Width || slot.height!=dst.Height))) Release();
+        (slot.width && (slot.width!=src.Width || slot.height!=src.Height))) Release();
     if (bridge.disabled) return false;
     if ((!bridge.owner && !bridge.Init(device,xrDevice,context)) ||
-        !bridge.Transfer(slot,source,destination,dst.Width,dst.Height)) {
+        !bridge.Transfer(slot,source,destination,src.Width,src.Height,sideBySide,target==Right?src.Width:0)) {
         const char* why=bridge.failure;
         const auto error=static_cast<unsigned long>(bridge.error);
         const auto removed=static_cast<unsigned long>(xrDevice->GetDeviceRemovedReason());
@@ -355,7 +382,7 @@ bool Copy(Target target,IDirect3DDevice9* device,IDirect3DSurface9* source,
     }
     if (slot.consumed==2)
         VR_LOG_INFO("GPU capture: %s %ux%u BGRA, DXVK to D3D11 shared texture, no scaling.",
-                    target==Hud ? "HUD" : target==Left ? "left" : "right",dst.Width,dst.Height);
+                    target==Hud ? "HUD" : target==Left ? "left" : "right",src.Width,src.Height);
     return true;
 }
 }

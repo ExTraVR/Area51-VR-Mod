@@ -21,6 +21,17 @@
 // "distance" used for level of detail stays the same.
 namespace vr::cull {
 
+// A movie uses the scripted lens. Allow 5 cm per eye at full depth
+// (the maximum in CinemaEyeOffset) plus a margin for camera filtering
+// and movement between the game's two frames. Never widen past the HMD.
+inline float FilmTangent(float lens, float headset, float nearCm, float depth, bool horizontal)
+{
+    if (!(nearCm >= 1.f && nearCm < 10000.f)) return headset;
+    const float closest = nearCm < 50.f ? nearCm : 50.f; // minimum convergence distance
+    const float needed = lens + .25f + (horizontal ? 5.f * depth / closest : 0.f);
+    return needed < headset ? needed : headset;
+}
+
 // From the SetTransform hook, before the call is passed on.
 void OnSetTransform(D3DTRANSFORMSTATETYPE state, const D3DMATRIX* matrix);
 

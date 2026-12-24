@@ -45,7 +45,7 @@ struct Actor {
         data[0xAC/4]=faction;
     }
 };
-static Actor one,two,ally,dying,corpse,player;
+static Actor one,two,ally,dying,corpse,player,rider;
 static unsigned model[2]={0,42};
 alignas(16) static float bones[2][16];
 static float distortion[3]={1,2,3};
@@ -191,6 +191,46 @@ __declspec(naked) static void Run()
         jmp CloakSite
     }
 }
+// skin_prop_surface::OnRender: matrices in EDI, count at esp+18h, skin at +80.
+__declspec(naked) static void PropPoseSite()
+{
+    __asm {
+        lea eax,[esp+18h]
+        mov ecx,ebx
+        ret
+    }
+}
+__declspec(naked) static void PropSite()
+{
+    __asm {
+        call ReceiveSkin
+        nop
+        popad
+        ret
+    }
+}
+__declspec(naked) static void RunProp()
+{
+    __asm {
+        pushad
+        sub esp,32
+        mov eax,count
+        mov [esp+14h],eax
+        mov ebx,actorPtr
+        mov edi,bonePtr
+        call PropPoseSite
+        add esp,32
+        lea esi,[ebx+80h]
+        push 0
+        push lod
+        push flags
+        push edi
+        lea eax,ambient
+        movd xmm2,lod
+        stc
+        jmp PropSite
+    }
+}
 static uintptr_t Draw(Actor& actor,bool cloak=false)
 {
     const unsigned before=draws;
@@ -198,6 +238,7 @@ static uintptr_t Draw(Actor& actor,bool cloak=false)
     actorPtr=uintptr_t(&actor);
     seenCarry=seenXmm=0;
     if (&actor==&corpse) RunRagdoll();
+    else if (&actor==&rider) RunProp();
     else Run();
     assert(draws==before+1 && seenLod==lod);
     if (!cloak) assert(seenCarry==1 && seenXmm==lod);
@@ -397,6 +438,12 @@ int main(int argc,char** argv)
         assert(!RagdollLayout(image.data()) && Retail(image.data()));
         image[va-kBase]^=1;
     }
+    assert(PropLayout(image.data()));
+    for (auto va:{kPropPose,kProp,uintptr_t(0x4C5DDB),uintptr_t(0x4C5E0B),uintptr_t(0x4C5E19)}) {
+        image[va-kBase]^=1;
+        assert(!PropLayout(image.data()) && Retail(image.data()) && RagdollLayout(image.data()));
+        image[va-kBase]^=1;
+    }
     assert(DeathLayout(image.data()));
     for (auto va:{0x56ED5F,0x56ED6A,0x5247E0,0x5248E0,0x4F7B5B,0x56EDF1,0x56EE1D,
                   0x56EE24,0x56EE58,0x56FA43,0x56F89A,0x56F0C0,0x55A697,0x4B6817}) {
@@ -410,6 +457,8 @@ int main(int argc,char** argv)
     assert(MH_CreateHook(&SkinSite,&AtSkin,&skinNext)==MH_OK);
     assert(MH_CreateHook(&CloakSite,&AtCloak,&cloakNext)==MH_OK);
     assert(MH_CreateHook(&RagdollSite,&AtRagdoll,&ragdollNext)==MH_OK);
+    assert(MH_CreateHook(&PropPoseSite,&AtPropPose,&propPoseNext)==MH_OK);
+    assert(MH_CreateHook(&PropSite,&AtProp,&propNext)==MH_OK);
     assert(MH_EnableHook(MH_ALL_HOOKS)==MH_OK);
     renderThread=GetCurrentThreadId();
     one.Init(0x123400000001ull,0x400);
@@ -528,6 +577,30 @@ int main(int argc,char** argv)
     }
     assert(stats.second==1007 && stats.fault==2);
     CheckDeathDetection();
+    {
+        // The elevator team, and nobody else drawn by the same routine.
+        const unsigned before=stats.replays[Rider];
+        for (auto id:kRiders) {
+            rider.Init(id,0);
+            rider.data[1]=0;
+            Start();
+            bones[0][12]=70.f; ambient=0x11223344; flags=0x10;
+            const auto pose=Draw(rider);
+            assert(pose!=bonePtr);
+            Right();
+            bones[0][12]=80.f; ambient=0x55; flags=0x40;
+            assert(Draw(rider)==pose && ((float*)pose)[12]==70.f && seenColor==0x11223344 && seenFlags==0x50);
+            assert(Draw(rider)==bonePtr);
+        }
+        assert(stats.replays[Rider]==before+4 && ridersPaired==0xF);
+        Start(); Draw(rider); Right(); ++lod; assert(Draw(rider)==bonePtr); --lod;
+        Start(); Draw(rider); Right(); count=1; assert(Draw(rider)==bonePtr); count=2;
+        Start(); testPip=1; assert(Draw(rider)==bonePtr); testPip=0;
+        rider.data[2]^=0x100;
+        Start(); assert(Draw(rider)==bonePtr && !pair.used); Right(); assert(Draw(rider)==bonePtr);
+        Reset(); assert(Draw(rider)==bonePtr);
+        puts("PASS elevator team replayed in the right eye with its light, crowds and other props untouched.");
+    }
     if (argc==3) RenderCheck();
     assert(MH_Uninitialize()==MH_OK);
     puts("PASS cache limit, unreadable matrices, recovery, 1000 consecutive stereo pairs.");

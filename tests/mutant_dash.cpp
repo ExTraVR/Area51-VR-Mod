@@ -1,5 +1,6 @@
 #include "../src/mutant_teleport.hpp"
 #include "../src/mutant_impact.hpp"
+#include "../src/pair_time.hpp"
 #include "../src/mutant_spit.hpp"
 #include "../src/platforming.hpp"
 #include "../src/mission_focus.hpp"
@@ -25,7 +26,7 @@ namespace stereo {
 bool IsActive(){return true;}
 int dashSteps=0;
 bool snapped=false;
-void NoteMutantDashStep(bool teleport) { ++dashSteps; snapped=teleport; }
+void NoteMutantDashStep(bool teleport) { ++dashSteps; snapped=teleport; } void NoteJumpLaunched(float) {}
 int gateTurns=0;
 bool FaceCheckpoint(float yaw) {
     assert(std::fabs(yaw-std::atan2(20.f,159.f))<.0001f);
@@ -67,6 +68,16 @@ bool DashHostile(uintptr_t,uintptr_t) { return true; }
 #undef VR_LOG_WARN
 }
 #include "../build/impact-bridge.inl"
+// The film lock holds the world for the right eye and gives its time to the next left eye.
+struct FilmLockCheck { FilmLockCheck() {
+    g_lockWorldOn=kLockFilm;
+    float left=.005f,right=.005f,next=.005f;
+    g_eye=0; PairTimeStep(&left);
+    g_eye=1; PairTimeStep(&right);
+    g_eye=0; PairTimeStep(&next);
+    assert(left==.005f && right==pair_time::kFilmStep && std::fabs(next-.0098f)<1e-6f && g_filmSteps==1);
+    g_lockWorldOn=0; g_pairClock={}; g_filmSteps=0;
+} } filmLockCheck;
 void __declspec(naked) FinishTimeStep() { __asm ret }
 float TickGame(float nativeScale) {
     float scaled;

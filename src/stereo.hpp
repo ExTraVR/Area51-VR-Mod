@@ -29,7 +29,7 @@ struct EyePose
 
 namespace stereo {
 
-void SetEyePoses(const EyePose eyes[2]);
+void SetEyePoses(const EyePose eyes[2], bool steamVR = false);
 // OpenXR LOCAL metres, including the configured IPD, before world scaling.
 bool RenderEyePosition(int eye, float position[3]);
 void InvalidatePoses();
@@ -147,6 +147,8 @@ bool GetGameCamera(D3DMATRIX* view, D3DMATRIX* proj);
 // The jump button went down: the next rise of the game camera is a jump (shown
 // JumpBoost times higher). Other rises (standing up from a crouch) are not boosted.
 void NoteJumpPressed();
+// The body left the ground now (also a press held over until landing), and will rise this far.
+void NoteJumpLaunched(float peakCm);
 void NoteMutantDashStep(bool teleport=false);
 // The game camera's world position (last frame seen).
 bool GetGameCameraPosition(float position[3]);
@@ -262,6 +264,9 @@ bool GameArmsShown();
 // no hands, no aim steering.
 void SetCinema(bool on);
 bool CinemaActive();
+unsigned CatwalkDeck();
+// While on (the elevator film), logs how far the lift is apart between the eyes.
+void WatchLift(bool on);
 // The gun's slide drawn this many cm back (0 = closed). The slide is found by
 // watching the game's own fire animation move it (remembered in vr_mod_gun.ini).
 void SetSlideBack(float centimetres);

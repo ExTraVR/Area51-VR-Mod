@@ -13,9 +13,16 @@
 #include <fstream>
 #include <vector>
 #include "../src/rescue.hpp"
+#include "../src/catwalk.hpp"
+#include "../src/pair_time.hpp"
 static DWORD clockMs=0;
 namespace vr::hooks {
 int g_eye=0;
+constexpr unsigned char kLockSetting=1,kLockFilm=2;
+unsigned char g_lockWorldOn=0;
+pair_time::Clock g_pairClock;
+unsigned long g_filmSteps=0;
+bool g_impactReady=true;
 #define GetTickCount() clockMs
 #include "../build/skip-controller.inl"
 #undef GetTickCount
@@ -23,6 +30,7 @@ int g_eye=0;
 
 static bool scene,boss,save,offered,rescuePrompt,control,film,grayReady;
 static bool playerView,edgarLine;
+static bool steam,elevator;
 static const vr::script::Scene* shot;
 static bool uncertain,changedOnCommit;
 static unsigned shotStops;
@@ -36,6 +44,7 @@ namespace vr {
 void LogWrite(LogLevel,const char*,...) {}
 const Config& GetConfig(){ return settings; }
 namespace xr {
+bool IsSteamVR(){return steam;}
 void PulseHand(int hand,float,float){assert(hand==1);}
 bool IsMenuMode(){return false;}
 void SetCinemaMode(bool on){film=on;}
@@ -47,6 +56,7 @@ bool IsActive(){return true;}
 bool GameArmsShown(){return false;}
 bool GetGameCameraPosition(float*){return false;}
 void SetCinema(bool on){scene=on;}
+void WatchLift(bool) {}
 }
 namespace gamestate {
 bool Valid(){return true;}
@@ -89,7 +99,7 @@ bool RescueAvailable(bool& expired){
 }
 int SkipCinemas(bool rescue){++skips; if(rescue)++rescues; return 1;}
 bool PlayingCinemaName(char* out,unsigned,int* markers,float* seconds){
-    strcpy_s(out,72,boss ? "SEQ_BLUSL1_CRISPYMUTATE" : "other");
+    strcpy_s(out,72,boss ? "SEQ_BLUSL1_CRISPYMUTATE" : elevator ? "SEQ_BLUSL0_ELEVATOR" : "other");
     *markers=0; *seconds=14; return true;
 }
 }
@@ -387,6 +397,15 @@ int main(int argc,char** argv)
         tick(true,99); assert(progress>.99f && progress<1.f);
         return tick(true,1);
     };
+    scene=elevator=true;
+    tick(false); assert(!hooks::g_elevatorFilm && !hooks::g_lockWorldOn);
+    steam=true; tick(false); assert(hooks::g_elevatorFilm && hooks::g_lockWorldOn==hooks::kLockFilm);
+    // Skipped: nothing plays any more, but the scene is still on screen.
+    playerView=true; tick(false); assert(hooks::g_elevatorFilm);
+    playerView=false; tick(false); assert(hooks::g_elevatorFilm);
+    scene=false; tick(false); assert(!hooks::g_elevatorFilm && !hooks::g_lockWorldOn);
+    steam=elevator=false;
+    std::puts("PASS: the catwalk filter only runs in the SteamVR elevator and resets on exit.");
     assert(tick(true).primary[1]);
     scene=boss=true;
     assert(!tick(true).primary[1] && offered && !skips);

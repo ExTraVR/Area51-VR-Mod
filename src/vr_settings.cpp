@@ -743,11 +743,13 @@ void DrawControls(Image& im, int edge)
 {
     const Px c = ToPx(im, { kPanel.l, kContentT, kPanel.r, kContentB });
     const float s = c.H() * 0.22f;
-    static const Callout left[] = {
+    // SteamVR never passes the Menu button on: holding the thumbstick pauses there.
+    const bool steam = xr::IsSteamVR();
+    const Callout left[] = {
         { "Y", "HOLD: MUTANT ABILITY|TAP: EXIT MUTANT ABILITY", 0.30f, -0.70f },
-        { "THUMBSTICK", "MOVE|PRESS: FLASHLIGHT", -0.30f, -0.55f },
+        { "THUMBSTICK", steam ? "MOVE   HOLD IN: PAUSE|PRESS: FLASHLIGHT" : "MOVE|PRESS: FLASHLIGHT", -0.30f, -0.55f },
         { "X", "TAP: USE, PICK UP|HOLD: SCAN", 0.16f, -0.36f },
-        { "MENU", "PAUSE", 0.04f, -0.10f },
+        { "MENU", steam ? "STEAMVR DASHBOARD" : "PAUSE", 0.04f, -0.10f },
         { "TRIGGER", "OFF-HAND GUN, RACK SLIDE|MUTANT: CONTAGION", 0.0f, 0.12f },
         { "GRIP", "GRENADE, SUPPORT HAND|MAGAZINE", 0.36f, 0.70f },
     };

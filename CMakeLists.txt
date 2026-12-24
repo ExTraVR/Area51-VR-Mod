@@ -76,6 +76,8 @@ src/ammo.cpp
     src/vr_settings.cpp
     src/smooth_text.cpp
     src/skip_prompt.cpp
+    src/screen_overlay.cpp
+    src/eye_check.cpp
     src/menu_font.cpp
     src/menu_style.cpp
     src/comfort.cpp

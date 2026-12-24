@@ -2,6 +2,7 @@
 // (render pass still open, as at Present), across a device reset, with the CPU
 // cost of the old read-back beside it. No game or headset needed.
 #include "../src/gpu_capture.cpp"
+#include "../src/screen_overlay.cpp"
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
@@ -139,7 +140,63 @@ int main(int argc, char** argv)
             pixels(eyes[eye].Get(), left, right);
             CHECK(SUCCEEDED(d->Present(nullptr, nullptr, nullptr, nullptr)));
         }
+        // Use the real filtered film surface then the regular back buffer in
+        // the same GPU slots. Distinct eye colours expose a stale copy.
+        vr::screen_overlay::FilmScreen screen{};
+        screen.count=4;
+        screen.points[0]={-.5f,-.5f,.5f,.5f,0,0};
+        screen.points[1]={W-.5f,-.5f,.5f,.5f,1,0};
+        screen.points[2]={W-.5f,H-.5f,.5f,.5f,1,1};
+        screen.points[3]={-.5f,H-.5f,.5f,.5f,0,1};
+        for (int frame=0;frame<4;++frame) {
+            DWORD colours[2]={0xffaa4200u+frame,0xff1100bbu+frame};
+            for (int i=0;i<2;++i) {
+                ComPtr<IDirect3DSurface9> back;
+                CHECK(SUCCEEDED(d->GetBackBuffer(0,0,D3DBACKBUFFER_TYPE_MONO,&back)));
+                Draw(d.Get(),colours[i],colours[i],1);
+                auto src=frame<2 ? vr::screen_overlay::ProjectFilm(d.Get(),back.Get(),screen) : back.Get();
+                CHECK(src && CopyOrRetry(i ? vr::gpu_capture::Right : vr::gpu_capture::Left,
+                                        d.Get(),src,dev.Get(),ctx.Get(),eyes[i].Get()));
+                CHECK(SUCCEEDED(d->Present(nullptr,nullptr,nullptr,nullptr)));
+            }
+            CHECK(vr::gpu_capture::Finish(500));
+            for (int i=0;i<2;++i) pixels(eyes[i].Get(),colours[i],colours[i]);
+        }
+        std::puts("PASS: 4K projected films back to gameplay through DXVK and D3D11, distinct pixels in both eyes.");
+        {
+            D3D11_TEXTURE2D_DESC wide=desc;
+            wide.Width=2*W;
+            ComPtr<ID3D11Texture2D> joined,snapshot;
+            CHECK(SUCCEEDED(dev->CreateTexture2D(&wide,nullptr,&snapshot)));
+            wide.Usage=D3D11_USAGE_DEFAULT;
+            wide.BindFlags=D3D11_BIND_RENDER_TARGET;
+            wide.CPUAccessFlags=0;
+            CHECK(SUCCEEDED(dev->CreateTexture2D(&wide,nullptr,&joined)));
+            for (int frame=0;frame<5;++frame) {
+                const DWORD colour[]={0xff123400u+frame,0xffbd7600u+frame};
+                for(int i=0;i<2;++i) {
+                    ComPtr<IDirect3DSurface9> back;
+                    CHECK(SUCCEEDED(d->GetBackBuffer(0,0,D3DBACKBUFFER_TYPE_MONO,&back)));
+                    Draw(d.Get(),colour[i],colour[i],1);
+                    auto src=frame<2 ? vr::screen_overlay::ProjectFilm(d.Get(),back.Get(),screen) : back.Get();
+                    CHECK(src && vr::gpu_capture::Copy(i ? vr::gpu_capture::Right : vr::gpu_capture::Left,
+                        d.Get(),src,dev.Get(),ctx.Get(),joined.Get(),true));
+                    CHECK(SUCCEEDED(d->Present(nullptr,nullptr,nullptr,nullptr)));
+                }
+                CHECK(vr::gpu_capture::Finish(500));
+                ctx->CopyResource(snapshot.Get(),joined.Get());
+                D3D11_MAPPED_SUBRESOURCE map{};
+                CHECK(SUCCEEDED(ctx->Map(snapshot.Get(),0,D3D11_MAP_READ,0,&map)));
+                for (UINT y=0;y<H;++y) {
+                    const auto row=reinterpret_cast<const DWORD*>(static_cast<BYTE*>(map.pData)+size_t(y)*map.RowPitch);
+                    for (UINT x=0;x<2*W;++x) CHECK(row[x]==colour[x/W]);
+                }
+                ctx->Unmap(snapshot.Get(),0);
+            }
+            std::puts("PASS: every pixel of five 7680x2160 combined pairs through the film-to-game transition.");
+        }
         vr::gpu_capture::Reset();
+        vr::screen_overlay::OnDeviceReset();
         CHECK(SUCCEEDED(d->Reset(&pp)));
         std::printf("Pass %d: 12 drawn 4K frames, every pixel exact; device reset ok\n", pass + 1);
     }
@@ -177,6 +234,47 @@ int main(int argc, char** argv)
         Reset();
         CHECK(!bridge.disabled && !Waiting() && retries == 0);
         std::puts("Setup failures: retried five times, exact pixels after recovery, then off until a reset");
+    }
+
+    // SteamVR hand-over: is the copy still running then, and does Finish really wait it out?
+    for (int layers : { 3, 60 }) {
+        double waited = 0;
+        int unfinished = 0;
+        for (int n = 0; n < 60; ++n) {
+            Draw(d.Get(), 0xFF7F901D + n, 0xFF402010, layers);
+            ComPtr<IDirect3DSurface9> back;
+            CHECK(SUCCEEDED(d->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &back)));
+            CHECK(CopyOrRetry(vr::gpu_capture::Right, d.Get(), back.Get(), dev.Get(), ctx.Get(), eyes[1].Get()));
+            const auto& slot = vr::gpu_capture::bridge.slots[vr::gpu_capture::Right];
+            unfinished += slot.timeline->GetCompletedValue() < slot.consumed;
+            const double before = Ms();
+            CHECK(vr::gpu_capture::Finish(2000));
+            waited += Ms() - before;
+            CHECK(slot.timeline->GetCompletedValue() >= slot.consumed);
+            CHECK(SUCCEEDED(d->Present(nullptr, nullptr, nullptr, nullptr)));
+        }
+        std::printf("%2d layers, right eye unfinished at hand-over in %d of 60 frames, waited %.2f ms\n",
+                    layers, unfinished, waited / 60);
+    }
+
+    // The real 8 ms limit: nothing that finishes inside it may be reported unfinished.
+    {
+        int late = 0, early = 0;
+        double longest = 0;
+        for (int n = 0; n < 600; ++n) {
+            Draw(d.Get(), 0xFF7F901D + n, 0xFF402010, 20);
+            ComPtr<IDirect3DSurface9> back;
+            CHECK(SUCCEEDED(d->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &back)));
+            CHECK(CopyOrRetry(vr::gpu_capture::Right, d.Get(), back.Get(), dev.Get(), ctx.Get(), eyes[1].Get()));
+            const double before = Ms();
+            const bool ok = vr::gpu_capture::Finish(8);
+            const double took = Ms() - before;
+            longest = (std::max)(longest, took);
+            if (!ok) { ++late; early += took < 7.9; }
+            CHECK(SUCCEEDED(d->Present(nullptr, nullptr, nullptr, nullptr)));
+        }
+        std::printf("8 ms limit: %d of 600 unfinished, %d of them given up early, longest wait %.2f ms\n", late, early, longest);
+        CHECK(!early);
     }
 
     // CPU time of the capture itself and of whole frames. Same drawing each time.

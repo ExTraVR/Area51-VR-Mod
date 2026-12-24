@@ -27,6 +27,10 @@ namespace {
 // (the padding is not assumed), and the seven flags just before it.
 constexpr int kMaxCandidates = 512;
 constexpr DWORD kRetryMs     = 2000;
+// While rising. 0 was not enough: the ground under the capsule (a stair edge, a slope, a
+// prop) can measure higher than the feet, and the game then ended the jump after 1 cm.
+constexpr float kRiseTolerance   = -50.0f;
+constexpr float kRetailTolerance = 5.0f;
 
 std::mutex        g_lock;
 float*            g_candidates[kMaxCandidates] = {};
@@ -48,7 +52,7 @@ bool IsFlag(int32_t v) { return v == 0 || v == 1; }
 
 bool SignatureMatches(const float* t)
 {
-    return t[1] == 50.0f && t[2] == 980.0f && t[3] < -100.0f && t[3] > -5000.0f && t[0] >= 0.0f && t[0] <= 50.0f;
+    return t[1] == 50.0f && t[2] == 980.0f && t[3] < -100.0f && t[3] > -5000.0f && t[0] >= kRiseTolerance && t[0] <= 50.0f;
 }
 
 // Offset (floats from T) of m_bFallMode, or 0.
@@ -93,6 +97,8 @@ int ScanRegion(const uint8_t* start, size_t size, float** out, int found)
 
 void SearchThread()
 {
+    // It reads all of the game's memory: never compete with drawing.
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
     const DWORD started = GetTickCount();
     static float* found[kMaxCandidates];
     int count = 0;
@@ -115,7 +121,7 @@ void SearchThread()
         g_candidateCount = count < kMaxCandidates ? count : kMaxCandidates;
         std::memcpy(g_candidates, found, sizeof(float*) * g_candidateCount);
     }
-    if (g_searches <= 3 || g_searches % 30 == 0)
+    if (g_searches <= 40 || g_searches % 30 == 0)
         VR_LOG_INFO("Jump physics: %d character physics records in memory (search %lu ms).", count,
                     GetTickCount() - started);
     g_lastSearch = GetTickCount();
@@ -228,10 +234,10 @@ bool SafeStep(float* t, int flagsOffset)
         {
             if (!g_lowered)
             {
-                g_saved   = t[0];
+                g_saved   = t[0] >= 0.0f ? t[0] : kRetailTolerance;
                 g_lowered = true;
             }
-            t[0] = 0.0f;
+            t[0] = kRiseTolerance;
             if (!g_jumpNoted)
             {
                 // The take-off speed (one frame of gravity already applied) and gravity: the peak.
@@ -251,6 +257,8 @@ bool SafeStep(float* t, int flagsOffset)
                 t[0]      = g_saved;
                 g_lowered = false;
             }
+            else if (t[0] < 0.0f)
+                t[0] = kRetailTolerance;   // never leave a body that cannot land
             if (!fall)
                 g_jumpNoted = false;
         }

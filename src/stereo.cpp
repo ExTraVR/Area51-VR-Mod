@@ -5,6 +5,8 @@
 #include "config.hpp"
 #include "cull.hpp"
 #include "gamestate.hpp"
+#include "hatch.hpp"
+#include "catwalk.hpp"
 #include "grenade.hpp"
 #include "hazmat.hpp"
 #include "hand_items.hpp"
@@ -244,7 +246,10 @@ struct State
     bool  inJump     = false;   // a jump in progress (shown boosted)
     float jumpBase   = 0.0f;    // steadied eye height at take-off
     float jumpPeak   = 0.0f;    // highest the game camera rose this jump (cm)
-    LARGE_INTEGER jumpStart = {};
+    float         jumpSeconds = 0.0f;
+    float         jumpSpeed   = 0.0f;    // shown rise speed (cm/s) while following the arc
+    float         jumpRawLast = 0.0f;
+    bool          jumpArc     = false;
     bool  jumping    = false;   // vertical camera move past the jump threshold: followed fully
     bool  scanAim    = false;   // pause controller steering through scanner animation
     Mat4 scanArmLocal{};        // Option B's starting pose in tracking space, shared by both eyes
@@ -339,6 +344,8 @@ struct State
 
     // Cutscene screen (SetCinema): the game's camera with side-by-side eyes.
     bool  cinema = false;
+    unsigned catwalkDeck = 0;
+    bool watchLift = false;
     bool  haveFilmHistory = false, haveFilmLens = false;
     Mat4  filmBase = {}, filmLens = {};
     unsigned long filmPairs = 0, filmResets = 0;
@@ -360,6 +367,9 @@ struct State
     bool loggedFirstEyes   = false;
     bool loggedFirstSprite = false;
     bool loggedVsMatch     = false;
+    double liftY[8]{}, liftWorst = 0, liftSum = 0;   // the elevator film's lift, eye against eye
+    unsigned liftSeen = 0, liftPairs = 0;
+    unsigned long long liftFrame = 0;
     bool loggedVsOverflow  = false;
     int  viewLogsLeft      = -1;   // initialised from config on first use
     int  projLogsLeft      = -1;
@@ -913,6 +923,8 @@ Mat4 LevelCamera(const float pos[3], float yaw, float hand)
 // (horizontal and vertical separately), smoothly, so the body still walks,
 // crouches and climbs but the view never moves unless you do.
 std::atomic<bool> g_jumpPressed{ false };
+std::atomic<float> g_jumpLaunched{ 0.0f };   // a jump that really left the ground: its peak (cm)
+constexpr float kJumpGravity = 1000.0f;      // cm/s2, the game's (character_physics +8C)
 unsigned g_jumpsLogged = 0;
 
 // How much higher than the game's own rise a jump is shown: enough that it
@@ -983,6 +995,7 @@ void StabilizePosition(const float raw[3], bool anchored)
     {
         g.inJump = g.jumping = false;
         g_jumpPressed = false;
+        g_jumpLaunched = 0.0f;
         for (int i = 0; i < 3; ++i)
             g.stablePos[i] = raw[i];
         g.stableValid = true;
@@ -1008,20 +1021,39 @@ void StabilizePosition(const float raw[3], bool anchored)
     // JumpBoost times higher, for the first 45 cm (a jump that also ends a crouch
     // is not stretched). Ends on landing, on dropping below the take-off height,
     // or after 1.5 s (landed on a ledge). Every jump is logged with its height.
-    if (g_jumpPressed.exchange(false))
+    // A press in the air does nothing here (user, Dec 23: jumps felt hitchy): it used to
+    // restart the jump view halfway up, from the wrong height. The next real launch does.
     {
-        if (g.inJump)
-            EndJump();
-        g.inJump    = true;
-        g.jumpBase  = g.stablePos[1];
-        g.jumpStart = now;
-        g.jumpPeak  = 0.0f;
-        g_jumpPeakPredicted = 0.0f;
+        const bool  pressed  = g_jumpPressed.exchange(false);
+        const float launched = g_jumpLaunched.exchange(0.0f);
+        const bool  underway = g.inJump && g.jumpPeak > 4.0f;
+        const bool  begin    = launched > 0.0f ? !g.inJump || underway : pressed && !underway;
+        if (begin)
+        {
+            if (g.inJump)
+                EndJump();
+            g.inJump    = true;
+            // Relaunched on landing, the view is still a little above the feet: start from the ground.
+            g.jumpBase  = launched > 0.0f ? (std::fmin)(raw[1], g.stablePos[1]) : g.stablePos[1];
+            g.jumpSeconds = 0.0f;
+            g.jumpPeak  = 0.0f;
+            g_jumpPeakPredicted = 0.0f;
+            g.jumpArc = false;
+        }
+        if (launched > 0.0f)
+        {
+            g_jumpPeakPredicted = launched;
+            // The speed left at the height already reached.
+            const float left = launched - (std::fmax)(0.0f, raw[1] - g.jumpBase);
+            g.jumpArc     = begin && anchored && left > 5.0f;
+            g.jumpSpeed   = g.jumpArc ? std::sqrt(2.0f * kJumpGravity * left) * JumpViewScale() : 0.0f;
+            g.jumpRawLast = raw[1];
+        }
     }
     if (g.inJump)
     {
         const float above   = raw[1] - g.jumpBase;
-        const float elapsed = static_cast<float>(now.QuadPart - g.jumpStart.QuadPart) / static_cast<float>(frequency.QuadPart);
+        const float elapsed = g.jumpSeconds += dt;   // headset frame time, like the filter itself
         const bool  rose    = g.jumpPeak > 4.0f;
         if ((above < 2.0f && (rose ? elapsed > 0.15f : elapsed > 0.4f)) || above < -kJumpCm || elapsed > 1.5f)
         {
@@ -1033,6 +1065,31 @@ void StabilizePosition(const float raw[3], bool anchored)
             const float boost   = JumpViewScale();
             const float boosted = above <= 0.0f ? above : above * boost;
             const float target = g.jumpBase + boosted;
+            if (g.jumpArc && dt > 0.0f)
+            {
+                // The game steps on its own uneven clock: at 540 cm/s, 2 ms of jitter is a
+                // 1 cm judder every frame. Fly the same arc on the headset's clock instead,
+                // drawn gently to the body, and never more than 3 cm ahead of a ceiling
+                // or a landing.
+                constexpr float kAhead = 3.0f, kPullTau = 0.08f;
+                const float rawSpeed = (raw[1] - g.jumpRawLast) / dt * boost;
+                g.jumpRawLast = raw[1];
+                const float fall = kJumpGravity * boost * dt;
+                float y = g.stablePos[1] + (g.jumpSpeed - 0.5f * fall) * dt;
+                g.jumpSpeed -= fall;
+                y += (target - y) * (1.0f - std::exp(-dt / kPullTau));
+                const bool pastCeiling = g.jumpSpeed > 0.0f && y > target + kAhead;
+                const bool pastFloor   = g.jumpSpeed <= 0.0f && y < target - kAhead;
+                if (pastCeiling || pastFloor)
+                {
+                    y = target + (pastCeiling ? kAhead : -kAhead);
+                    g.jumpSpeed = rawSpeed;
+                }
+                if (std::fabs(target - y) > 15.0f)
+                    g.jumpArc = false;   // thrown, lifted, a jump pad: follow the body as before
+                g.stablePos[1] = y;
+                return;
+            }
             g.stablePos[1] += (target - g.stablePos[1]) * follow;
             return;
         }
@@ -1262,7 +1319,7 @@ bool ArmsHeld();   // the reload or death hold (defined with g_deathRig)
 void ReleaseScannerArm();
 }
 
-void SetEyePoses(const EyePose eyes[2])
+void SetEyePoses(const EyePose eyes[2], bool steamVR)
 {
     const Config& config = GetConfig();
 
@@ -1272,7 +1329,9 @@ void SetEyePoses(const EyePose eyes[2])
     float d[3] = { eyes[1].position[0] - eyes[0].position[0], eyes[1].position[1] - eyes[0].position[1],
                    eyes[1].position[2] - eyes[0].position[2] };
     const float headsetIpd = std::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
-    if (config.ipdMM > 0.0f && headsetIpd > 1e-4f)
+    const bool nativeSpacing = steamVR && config.steamVRHeadsetIPD && headsetIpd >= .04f && headsetIpd <= .10f;
+    const bool fixedSpacing = !nativeSpacing && config.ipdMM > 0.0f && headsetIpd > 1e-4f;
+    if (fixedSpacing)
     {
         const float scale = (config.ipdMM * 0.001f) / headsetIpd;
         for (int i = 0; i < 3; ++i)
@@ -1326,7 +1385,39 @@ void SetEyePoses(const EyePose eyes[2])
         const float dz = g.eyes[1].offsetCm[2] - g.eyes[0].offsetCm[2];
         VR_LOG_INFO("IPD: headset reports %.1f mm, applied %.1f mm (%s), WorldScale %.2f",
                     headsetIpd * 1000.0f, std::sqrt(dx * dx + dy * dy + dz * dz) * 10.0f,
-                    config.ipdMM > 0.0f ? "IPD setting" : "headset", config.worldScale);
+                    fixedSpacing ? "IPD setting" : nativeSpacing ? "SteamVR headset" : "headset", config.worldScale);
+    }
+
+    // The VR software can change the lens angles or eye distance while playing
+    // (SteamVR's own settings do). Record it, or a stereo report can't be explained.
+    {
+        static float last[11] = {};
+        static int linesLeft = 40;
+        float now[11];
+        for (int e = 0; e < 2; ++e)
+        {
+            now[e * 4]     = eyes[e].angleLeft * kRadToDeg;
+            now[e * 4 + 1] = eyes[e].angleRight * kRadToDeg;
+            now[e * 4 + 2] = eyes[e].angleUp * kRadToDeg;
+            now[e * 4 + 3] = eyes[e].angleDown * kRadToDeg;
+        }
+        now[8] = headsetIpd * 1000.0f;
+        // Right eye relative to the left, in the left eye's own axes: height (mm) and tilt (deg).
+        const float* a = eyes[0].orientation;
+        const float* b = eyes[1].orientation;
+        now[9]  = 1000.0f * (2.0f * (a[0] * a[1] - a[3] * a[2]) * d[0] + (1.0f - 2.0f * (a[0] * a[0] + a[2] * a[2])) * d[1] +
+                             2.0f * (a[1] * a[2] + a[3] * a[0]) * d[2]);
+        now[10] = 2.0f * (a[3] * b[0] - a[0] * b[3] - a[1] * b[2] + a[2] * b[1]) * kRadToDeg;
+        bool changed = false;
+        for (int k = 0; k < 11; ++k)
+            changed = changed || std::fabs(now[k] - last[k]) > 0.3f;
+        if (changed && linesLeft > 0)
+        {
+            --linesLeft;
+            VR_LOG_INFO("Eye geometry: LEFT L %.1f R %.1f U %.1f D %.1f | RIGHT L %.1f R %.1f U %.1f D %.1f deg | headset IPD %.1f mm | right eye %.1f mm higher, tilted %.2f deg.",
+                        now[0], now[1], now[2], now[3], now[4], now[5], now[6], now[7], now[8], now[9], now[10]);
+            std::memcpy(last, now, sizeof(last));
+        }
     }
 }
 
@@ -1451,6 +1542,7 @@ void SetActiveEye(int eye, bool canRender, long long displayTimeNs)
     g.haveSceneView = g.haveSceneProj = false;
     g.lastViewIdentity = g.lastProjPerspective = g.identityViewPatched = g.fixupPending = false;
     g.pairRejected = false;
+    g.catwalkDeck = 0;
     g.frameAnglesValid = false;
     g.handXformValid  = false;
     g_caps[0].valid = g_caps[1].valid = false;
@@ -5987,6 +6079,7 @@ void StabilizeSupport(const DrawCall& call,const DrawInfo& info)
 static bool PoseFirstPerson(const UploadFn& upload, const DrawCall* call, const DrawInfo* info,
                             const float posed[][3], float modelX, bool nativeMelee);
 
+
 bool BeforeDraw(const UploadFn& upload, const DrawCall* call)
 {
     g_clawCuffTriangles=0;
@@ -7936,6 +8029,11 @@ void NoteJumpPressed()
     g_jumpPressed = true;
 }
 
+void NoteJumpLaunched(float peakCm)
+{
+    g_jumpLaunched = peakCm;
+}
+
 bool GetGameCameraPosition(float position[3])
 {
     if (!g_gameCamValid)
@@ -8037,6 +8135,34 @@ bool CinemaActive()
     return g.cinema;
 }
 
+unsigned CatwalkDeck() { return g.cinema ? g.catwalkDeck : 0; }
+void WatchLift(bool on)
+{
+    if (!on && g.watchLift)
+        VR_LOG_INFO("Elevator: the lift was up to %.2f cm apart between the eyes, %.2f on average, over %u pairs.",
+                    g.liftWorst, g.liftPairs ? g.liftSum / g.liftPairs : 0., g.liftPairs);
+    if (on != g.watchLift) { g.liftSeen = 0; g.liftWorst = g.liftSum = 0; g.liftPairs = 0; }
+    g.watchLift = on;
+}
+// Elev_Elev_01 rides at (-13200, y, 2400). The fixed wall pieces on that line all stand on
+// whole metres. How far did the lift move between the left and the right picture?
+static void NoteLift(const double position[4])
+{
+    if (std::fabs(position[0] + 13200) > .5 || std::fabs(position[2] - 2400) > .5 ||
+        std::fabs(position[1] - 100 * std::round(position[1] / 100)) < 1)
+        return;
+    if (g.eye == 0) {
+        if (g.liftFrame != g_frameNo) { g.liftFrame = g_frameNo; g.liftSeen = 0; }
+        if (g.liftSeen < 8) g.liftY[g.liftSeen++] = position[1];
+    } else if (g.liftSeen && g.liftFrame + 1 == g_frameNo) {
+        double apart = 1e9;
+        for (unsigned i = 0; i < g.liftSeen; ++i) apart = std::fmin(apart, std::fabs(position[1] - g.liftY[i]));
+        g.liftSeen = 0;   // one sample a pair
+        g.liftWorst = std::fmax(g.liftWorst, apart);
+        g.liftSum += apart;
+        ++g.liftPairs;
+    }
+}
 int LastDrawStage() { return g_drawStage; }
 bool LastDrawFarBone() { const bool wasFar = g_drawFarBone; g_drawFarBone = false; return wasFar; }
 bool DualFiring() { return g_pairPose.tracked && (g_pairPose.kick[0] > 0.f || g_pairPose.kick[1] > 0.f); }
@@ -8713,6 +8839,29 @@ const float* FilterVertexShaderConstants(UINT startRegister, const float* data, 
         {
             k += 3;
             continue;
+        }
+
+        if (g.watchLift && g.cinema && isObject) NoteLift(object[3]);
+        g.catwalkDeck = g.cinema && isObject ? catwalk::Deck(object[3]) : 0;
+        if (isObject)
+        {
+            if (const double drop = hatch::Drop(object[3], InverseRigid(g.renderView).m[3][1]))
+            {
+                object[3][1] -= drop;
+                static bool logged = false;
+                if (!logged)
+                    VR_LOG_INFO("Elevator shaft: the hidden second hatch is drawn %.0f cm lower, so the two no longer flicker.", drop);
+                logged = true;
+            }
+            if (const double push = hatch::WallPush(object[3], InverseRigid(g.renderView).m[3][1]))
+            {
+                object[3][2] += push;
+                static bool logged = false;
+                if (!logged)
+                    VR_LOG_INFO("Elevator shaft: the doubled wall behind the elevator is drawn up to %.0f cm deeper, so its two copies no longer flicker.",
+                                hatch::kWallPush);
+                logged = true;
+            }
         }
 
         // Object * eye W2C
