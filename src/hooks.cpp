@@ -20,6 +20,9 @@
 #include "menu_style.hpp"
 #include "vr_settings.hpp"
 #include "comfort.hpp"
+#include "mirror_picture.hpp"
+#include "mirror_window.hpp"
+#include "close_game.hpp"
 #include "hit_shake.hpp"
 #include "spotlight.hpp"
 #include "hud_panel.hpp"
@@ -842,56 +845,27 @@ bool HookSlot(void* object, int slot, T detour, T* original, const char* name)
 }
 
 // ---------------------------------------------------------------------------
-// Desktop mirror: alternate-frame stereo renders the left eye on one game
-// frame and the right eye on the next, and every frame reaches the window,
-// so the monitor flickered between the eyes. Keep a copy of each left-eye
-// frame and put it back into the back buffer before the right-eye frame is
-// presented. The headset images are captured before this and are unchanged.
+// Desktop mirror: the left eye on every frame, in its true shape (mirror_picture.hpp).
 // ---------------------------------------------------------------------------
-IDirect3DSurface9* g_mirrorCopy = nullptr;
-bool g_mirrorValid = false;
+mirror_picture::Mirror g_mirror;
+float g_mirrorCentre[2], g_mirrorSpan[2];   // the left eye's view, noted when it is captured
 
-void ReleaseMirror()
+void SteadyMirror(IDirect3DDevice9* device, int eye, bool film)
 {
-    if (g_mirrorCopy) g_mirrorCopy->Release();
-    g_mirrorCopy = nullptr;
-    g_mirrorValid = false;
-}
-
-// eye: 0 = this frame is the left eye (save it), 1 = right eye (show the
-// saved left eye instead), -1 = not a stereo frame (menus, loading: as is).
-void SteadyMirror(IDirect3DDevice9* device, int eye)
-{
-    if (eye < 0) { g_mirrorValid = false; return; }
-    IDirect3DSurface9* back = nullptr;
-    if (FAILED(device->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &back)) || !back)
+    const float aspect = mirror_window::Aspect();
+    if (!g_mirror.Show(device, eye, film ? nullptr : g_mirrorCentre, film ? nullptr : g_mirrorSpan, aspect) || film)
         return;
-    D3DSURFACE_DESC desc{}, have{};
-    if (SUCCEEDED(back->GetDesc(&desc)))
+    static RECT logged{};
+    const RECT& part = g_mirror.Part();
+    if (eye == 0 && !EqualRect(&logged, &part))
     {
-        if (g_mirrorCopy && (FAILED(g_mirrorCopy->GetDesc(&have)) || have.Width != desc.Width ||
-                             have.Height != desc.Height || have.Format != desc.Format))
-            ReleaseMirror();
-        if (!g_mirrorCopy && FAILED(device->CreateRenderTarget(desc.Width, desc.Height, desc.Format, D3DMULTISAMPLE_NONE,
-                                                               0, FALSE, &g_mirrorCopy, nullptr)))
-            g_mirrorCopy = nullptr;
-        if (g_mirrorCopy)
-        {
-            if (eye == 0)
-                g_mirrorValid = SUCCEEDED(device->StretchRect(back, nullptr, g_mirrorCopy, nullptr, D3DTEXF_NONE));
-            else if (g_mirrorValid)
-                device->StretchRect(g_mirrorCopy, nullptr, back, nullptr, D3DTEXF_NONE);
-            static bool logged = false;
-            if (!logged && g_mirrorValid)
-            {
-                logged = true;
-                VR_LOG_INFO("Mirror: the desktop window shows the left eye on every frame (%ux%u).", desc.Width, desc.Height);
-            }
-        }
+        static int lines = 0;
+        logged = part;
+        if (++lines <= 20)
+            VR_LOG_INFO("Mirror: the desktop window shows the left eye on every frame, undistorted: %ldx%ld of its image, from %ld,%ld.",
+                        part.right - part.left, part.bottom - part.top, part.left, part.top);
     }
-    back->Release();
 }
-
 // ---------------------------------------------------------------------------
 // IDirect3DDevice9::Present: end of every game frame (eng_PageFlip,
 // d3deng.cpp:1062). Drives the OpenXR frame loop and the alternate-frame eyes.
@@ -909,6 +883,7 @@ HRESULT STDMETHODCALLTYPE Hook_Present(IDirect3DDevice9* device, const RECT* sou
     const Config& config = GetConfig();
     menu_style::OnFrame(device, !config.enableXR || xr::IsMenuMode());
     int mirrorEye = -1;   // which eye this frame rendered, for the desktop mirror
+    bool mirrorFilm = false;   // a cutscene: already in the screen's shape
 
     if (!g_loggedPresent)
     {
@@ -963,6 +938,7 @@ HRESULT STDMETHODCALLTYPE Hook_Present(IDirect3DDevice9* device, const RECT* sou
                         if (g_elevatorFilm) g_deck.EndEye(g_eye);
                         xr::CaptureEye(device, g_eye);
                         mirrorEye = g_eye;
+                        mirrorFilm = true;
                     }
                     else if (stereoFrame)
                     {
@@ -1028,6 +1004,8 @@ HRESULT STDMETHODCALLTYPE Hook_Present(IDirect3DDevice9* device, const RECT* sou
                         hud_panel::Capture(device, g_eye);   // the HUD image to its panel
                         xr::CaptureEye(device, g_eye);
                         mirrorEye = g_eye;
+                        if (!g_eye)
+                            stereo::EyeForwardUV(g_mirrorCentre, g_mirrorSpan);
                         if (config.eyeCheck && xr::IsSteamVR())
                         {
                             if (const int pair = eye_check::AfterEye(device, g_eye, GetTickCount(), ExeDirectory()))
@@ -1217,7 +1195,8 @@ HRESULT STDMETHODCALLTYPE Hook_Present(IDirect3DDevice9* device, const RECT* sou
         }
     }
 
-    SteadyMirror(device, mirrorEye);
+    SteadyMirror(device, mirrorEye, mirrorFilm);
+    mirror_window::OnPresent();
     return o_Present(device, sourceRect, destRect, destWindow, dirtyRegion);
 }
 
@@ -1888,18 +1867,21 @@ HRESULT STDMETHODCALLTYPE Hook_Reset(IDirect3DDevice9* device, D3DPRESENT_PARAME
     wheel::OnDeviceReset();
     body::OnDeviceReset();
     hazmat::OnDeviceReset();
-    ReleaseMirror();
+    g_mirror.Release();
+    mirror_window::Request mirror;
     if (device && params) {
         IDirect3D9* d3d = nullptr;
         if (SUCCEEDED(device->GetDirect3D(&d3d)) && d3d) {
             D3DDEVICE_CREATION_PARAMETERS creation{};
             device->GetCreationParameters(&creation);
+            mirror = mirror_window::Begin(params->hDeviceWindow ? params->hDeviceWindow : creation.hFocusWindow, params);
             comfort::FitPresentParameters(d3d, creation.AdapterOrdinal, params);
             d3d->Release();
         }
     }
     hud_panel::OnReset();   // its render targets are in the default pool
     const HRESULT hr = o_Reset(device, params);
+    mirror_window::End(mirror, params);
     VR_LOG_INFO("Device Reset -> 0x%08lX", static_cast<unsigned long>(hr));
     return hr;
 }
@@ -1994,14 +1976,17 @@ HRESULT STDMETHODCALLTYPE Hook_CreateDevice(IDirect3D9* d3d, UINT adapter, D3DDE
                     FormatName(params->BackBufferFormat), params->Windowed,
                     static_cast<int>(params->SwapEffect), static_cast<unsigned long>(behaviorFlags));
 
+    const auto mirror = mirror_window::Begin((params && params->hDeviceWindow) ? params->hDeviceWindow : focusWindow, params);
     comfort::FitPresentParameters(d3d, adapter, params);   // a resolution the display lacks: windowed
     const HRESULT hr = o_CreateDevice(d3d, adapter, deviceType, focusWindow, behaviorFlags, params, outDevice);
+    mirror_window::End(mirror, params);
     VR_LOG_INFO("CreateDevice -> 0x%08lX, device %p", static_cast<unsigned long>(hr),
                 outDevice ? static_cast<void*>(*outDevice) : nullptr);
 
     if (SUCCEEDED(hr) && outDevice && *outDevice)
     {
         InstallDeviceHooks(*outDevice);
+        close_game::Install((params && params->hDeviceWindow) ? params->hDeviceWindow : focusWindow);
         version_label::Install();   // the menu's "ver 1.1" shows the mod's version
         vr_menu::Install();         // VR SETTINGS on the main menu
         menu_style::Install();      // sharp letters and the darker panel

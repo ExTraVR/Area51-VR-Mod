@@ -1,5 +1,6 @@
 #include "key_bindings.hpp"
 #include "log.hpp"
+#include "mirror_window.hpp"
 
 #include <windows.h>
 
@@ -17,6 +18,8 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID reserved)
         DisableThreadLibraryCalls(module);
         if (GetPrivateProfileIntW(L"VR", L"EnableXR", 1, (vr::ExeDirectory() + L"\\vr_mod.ini").c_str()))
             vr::g_defaultKeysRestored = vr::bindings::UseDefaults(vr::ExeDirectory());
+        if (GetPrivateProfileIntW(L"VR", L"MirrorWindow", 2, (vr::ExeDirectory() + L"\\vr_mod.ini").c_str()))
+            vr::mirror_window::UseMonitorPixels();   // must come before the game makes its window
         break;
 
     case DLL_PROCESS_DETACH:

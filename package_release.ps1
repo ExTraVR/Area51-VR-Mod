@@ -13,19 +13,22 @@
 
 .EXAMPLE
     .\package_release.ps1
-    .\package_release.ps1 -Version 0.9.12
+    .\package_release.ps1 -Version 0.9.14
 #>
 [CmdletBinding()]
 param(
-    # Shown in the menu and the zip's name. 0.x versions are called beta. The project's own version is not changed.
+    # Shown in the menu and the zip's name. 0.x versions are called beta. Default: the version in CMakeLists.txt.
     [ValidatePattern('^\d{1,3}\.\d{1,3}\.\d{1,3}$')]
-    [string]$Version = '0.9.11',
+    [string]$Version,
     # Build just a test installer, keeping the public builds and staging folder intact.
     [switch]$SteamLinkTest
 )
 
 Set-StrictMode -Version 2
 $ErrorActionPreference = 'Stop'
+# Read here, not as the parameter's default: Windows PowerShell has no $PSScriptRoot there when started with -File.
+if (-not $Version) { $Version = [regex]::Match([IO.File]::ReadAllText((Join-Path $PSScriptRoot 'CMakeLists.txt')), 'project\(A51VRMod VERSION (\d+\.\d+\.\d+)').Groups[1].Value }
+if (-not $Version) { throw 'No version found in CMakeLists.txt.' }
 
 $Root      = $PSScriptRoot
 $BuildDir  = Join-Path $Root 'build\package'

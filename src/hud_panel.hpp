@@ -8,7 +8,8 @@
 namespace vr::hud_panel {
 using HudRender = void(__fastcall*)(void* self, void* edx, void* player);
 
-// Runs one HUD part's OnRender, into the panel image when the panel is in use.
+// Runs one HUD part's OnRender, into the panel image when the panel is in use. Not at all while
+// the headset isn't showing the game.
 void Render(HudRender original, void* self, void* edx, void* player);
 // From hud_health::OnRender: finds the HUD's part list next to it and hooks the text,
 // info box and scanner parts (once).

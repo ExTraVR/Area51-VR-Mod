@@ -46,6 +46,7 @@ void ClearHud();
 // Cutscene screen: the two eye images (CaptureEye) are shown on the menu's virtual
 // screen, each to its own eye (a 3D film), instead of around you.
 void SetCinemaMode(bool cinema);
+bool IsCinemaMode();
 
 // Motion controllers, read once per frame after BeginFrame.
 struct ControllerInput

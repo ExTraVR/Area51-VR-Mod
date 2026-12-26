@@ -129,6 +129,11 @@ bool VTable(uintptr_t a) { return a >= 0x700000 && a < 0x780000; }
 void Render(HudRender original, void* self, void* edx, void* player)
 {
     IDirect3DDevice9* device = g_device;
+    // VR is in use but the headset isn't showing the game (taken off, or VR's own menu is over
+    // it): the part would be drawn flat at the bottom of the desktop picture (user, Dec 25).
+    // Menus and cutscenes keep theirs, for the subtitles.
+    if ((device || xr::IsRunning()) && !xr::HudPanelActive() && !xr::IsMenuMode() && !xr::IsCinemaMode())
+        return;
     if (!device || !xr::HudPanelActive() || !Begin(device)) {
         original(self, edx, player);
         return;

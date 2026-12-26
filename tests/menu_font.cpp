@@ -69,13 +69,14 @@ static int Run(const std::string& dir, const char* name, int count, int line, in
         CHECK(now < was * (scale < 1.4f ? 1.406f : 1.318f));
         if (scale == 4.f) {
             // v0.1.151: the credit under the menu keeps its capitals ("ExTra").
-            const std::string label = "v0.1.151" " - made by ExTra";
+            const std::string label = "beta v0.9.18" " - made by ExTra";
             for (const char* pair : { "eE", "xX", "tT", "rR", "aA", "mM", "dD", "bB", "yY" })
                 CHECK(s.map[int(pair[0])].bitmap != s.map[int(pair[1])].bitmap);
-            int wide = 0, widest = 0;
+            int wide = 0;
             for (char c : label) wide += r.chars[s.map[int(c)].bitmap].w;
-            for (char c : std::string("ver 1.1.89007u")) widest += r.chars[s.map[int(c)].bitmap].w;
-            CHECK(wide < 2 * widest);
+            // The game centres this line without clipping. At 540 lines a 5:4 screen, the narrowest, is 675 wide.
+            std::printf("%s: the version line is %.0f of 675 wide.\n", name, wide / scale);
+            CHECK(wide / scale < 675 / 2.f);
             std::vector<uint8_t> px(size_t(wide) * r.line * 4, 20);
             int at = 0;
             for (char c : label) {

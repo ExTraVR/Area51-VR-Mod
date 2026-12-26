@@ -152,6 +152,13 @@ it first.
   lower its resolution. If it stutters mostly when new things appear, delete the
   dxvk.enableGraphicsPipelineLibrary line from dxvk.conf. That line avoids a
   crash seen on an NVIDIA card, so put it back if the game starts crashing.
+- Recording or streaming:
+  use a Window Capture of A51.exe in OBS. Don't minimize the game, or OBS shows
+  black. For a smaller window, set DESKTOP VIEW to WINDOW in VR SETTINGS, under
+  DISPLAY.
+- The window on your monitor causes trouble:
+  close the game and set MirrorWindow=0 in vr_mod.ini. If the line isn't there,
+  add it under [VR]. That is the game's real fullscreen.
 - White outlines, or no picture in the headset:
   don't force anti-aliasing in your graphics card's control panel.
 - The log says it could not load d3d9_dxvk.dll:

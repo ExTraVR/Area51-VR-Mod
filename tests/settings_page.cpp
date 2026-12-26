@@ -18,6 +18,8 @@ void SaveWeaponPitch(int) { ++saves; }
 int PitchGunIndex(const char*) { return -1; }
 namespace gamestate { bool Valid() { return false; } const char* CurrentWeaponType() { return ""; } }
 namespace comfort { float ReadResolutionScale() { return 1; } bool WriteResolutionScale(float) { ++saves; return true; } }
+static bool windowLive = true;
+namespace mirror_window { bool Refresh() { return windowLive; } }
 namespace vr_menu { void PlayMenuSound(const char*) {} }
 static bool steamVr = false;
 namespace xr { bool IsSteamVR() { return steamVr; } bool IsMenuMode() { return true; } void PulseClick() {} void LockEyeHeight(const char*) {} }
@@ -64,6 +66,24 @@ static int Input()
         }
     }
     CHECK(saves > 15);
+    // DESKTOP VIEW: window <-> borderless full screen, live; after real fullscreen it asks for a restart.
+    {
+        const Item& view = kItems[20];
+        CHECK(!std::strcmp(view.label, "DESKTOP VIEW") && TabOf(20) == kDisplay);
+        testConfig.mirrorWindow = 1; g_viewChanged = false;
+        Changed(20, 1); CHECK(testConfig.mirrorWindow == 2 && view.get() == 1 && !g_viewChanged);
+        Changed(20, 0); CHECK(testConfig.mirrorWindow == 1 && view.get() == 0 && !g_viewChanged);
+        testConfig.mirrorWindow = 0; windowLive = false; CHECK(view.get() == 1);
+        Changed(20, 0); CHECK(testConfig.mirrorWindow == 1 && g_viewChanged);
+        windowLive = true; g_viewChanged = false;
+    }
+    // Rows never overlap, and stay inside the content area.
+    for (int t = 0; t < kTabCount; ++t)
+        for (int r = 0; r < kTabRows[t]; ++r) {
+            const Rect row = RowRect(kTabItems[t][r]), w = Widget(kTabItems[t][r]);
+            CHECK(w.t >= row.t && w.b <= row.b && row.b <= kContentB + 1e-4f);
+            if (r) CHECK(row.t >= RowRect(kTabItems[t][r - 1]).b - 1e-4f);
+        }
     // The stick alone walks down every row to DONE and around again; the tabs wrap both ways.
     for (int t = 0; t < kTabCount; ++t) {
         PreviewState(t, 0, false);

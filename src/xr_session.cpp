@@ -12,6 +12,7 @@
 #include "vr_settings.hpp"
 #include "stereo.hpp"
 #include "version.hpp"
+#include "xr_layers.hpp"
 
 #include <windows.h>
 #include <tlhelp32.h>
@@ -874,6 +875,9 @@ namespace {
 // Loads the active runtime and finds its headset.
 bool OpenHeadset()
 {
+    for (const std::string& name : xr_layers::SkipUnusable())
+        VR_LOG_WARN("OpenXR: skipped the add-on %s: it is 64-bit and this game is 32-bit. It still works in other games.", name.c_str());
+
     if (!LoadLoader() || !CheckExtensions())
         return false;
 
@@ -1737,6 +1741,8 @@ bool IsMenuMode()
 {
     return g_menuMode;
 }
+
+bool IsCinemaMode() { return g_cinemaMode; }
 
 void SetCinemaMode(bool cinema)
 {

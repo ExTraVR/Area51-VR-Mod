@@ -126,6 +126,9 @@ struct Config
     // as logged by "Cutscene: name ..."; comma-separated, case-insensitive, part of a name works).
     char  noSkipCutscenes[512] = {};
     int   gloveStyle        = 2;      // 0 = the game's grey hazmat gloves, 1 = black with graphite accents, 2 = graphite and black
+    int   mirrorWindow      = 2;      // desktop picture: 0 = real fullscreen, 1 = borderless window, 2 = borderless, fills the monitor
+    int   mirrorWidth       = 0;      // the window's size in monitor pixels, 0 = automatic; the headset's render size is separate
+    int   mirrorHeight      = 0;
     bool  hideCrosshair     = true;   // hide the game's flat crosshair (it follows the head, not the gun)
     bool  manualReload      = true;   // B ejects the magazine; reload by hand from the left hip
     float hideReloadSeconds = 0.0f;   // unused: the game's own reload no longer runs (kept for old ini files)

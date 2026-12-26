@@ -23,6 +23,7 @@
 #include "config.hpp"
 #include "gamestate.hpp"
 #include "log.hpp"
+#include "mirror_window.hpp"
 #include "smooth_text.hpp"
 #include "vr_menu.hpp"
 #include "xr_session.hpp"
@@ -62,6 +63,7 @@ constexpr int kHudSizes = 8;    // 30% .. 100% in 10% steps (100% = largest that
 float HudFeet() { return C().hudDistance / 0.3048f; }
 float g_resScale = 1.f;
 bool  g_resChanged = false;
+bool  g_viewChanged = false;    // DESKTOP VIEW waits for a restart
 
 const char* OnOff(int i) { return i ? "ON" : "OFF"; }
 
@@ -157,6 +159,11 @@ const Item kItems[] = {
     { "DISABLE WAYPOINTS", Kind::Check, 2,
       [] { return C().showWaypoints ? 0 : 1; },
       [](int i) { C().showWaypoints = i == 0; Save(L"DisableWaypoints", float(i)); }, OnOff, Never },
+    // User, Dec 25: the monitor's picture. Only the desktop; the headset image is the same.
+    { "DESKTOP VIEW", Kind::Segment, 2,
+      [] { return C().mirrorWindow == 1 ? 0 : 1; },
+      [](int i) { C().mirrorWindow = i + 1; Save(L"MirrorWindow", float(i + 1)); g_viewChanged = !mirror_window::Refresh(); },
+      [](int i) { return i ? "FULL SCREEN" : "WINDOW"; }, Never },
     // v0.1.77: the all-guns GUN PITCH row gave way to the per-gun rows (GunPitch in
     // vr_mod.ini still adds to every gun).
 };
@@ -165,19 +172,26 @@ constexpr int kItemCount = sizeof(kItems) / sizeof(kItems[0]);   // MENU DISTANC
 // Four short tabs (user, Dec 21). Rows are kItems numbers, top to bottom.
 enum Tab { kComfort, kDisplay, kWeapons, kControls, kTabCount };
 constexpr const char* kTabNames[kTabCount] = { "COMFORT", "DISPLAY", "WEAPONS", "CONTROLS" };
-constexpr int kMaxRows = 7;
-constexpr int kTabRows[kTabCount] = { 7, 7, 6, 0 };
+constexpr int kMaxRows = 8;
+constexpr int kTabRows[kTabCount] = { 7, 8, 6, 0 };
 constexpr int kTabItems[kTabCount][kMaxRows] = {
-    { 0, 1, 2, 3, 4, 5, 6 },
-    { 10, 11, 12, 13, 14, 7, 19 },
-    { 8, 9, 15, 16, 17, 18, -1 },
-    { -1, -1, -1, -1, -1, -1, -1 },
+    { 0, 1, 2, 3, 4, 5, 6, -1 },
+    { 10, 20, 11, 12, 13, 14, 7, 19 },
+    { 8, 9, 15, 16, 17, 18, -1, -1 },
+    { -1, -1, -1, -1, -1, -1, -1, -1 },
 };
 int RowOf(int item)
 {
     for (const auto& tab : kTabItems)
         for (int row = 0; row < kMaxRows; ++row)
             if (tab[row] == item) return row;
+    return 0;
+}
+int TabOf(int item)
+{
+    for (int tab = 0; tab < kTabCount; ++tab)
+        for (int row = 0; row < kTabRows[tab]; ++row)
+            if (kTabItems[tab][row] == item) return tab;
     return 0;
 }
 
@@ -190,9 +204,11 @@ constexpr Rect kPanel = At(150, 54, 1620, 972);
 constexpr Rect kTabs[kTabCount] = { At(210, 172, 360, 64), At(590, 172, 360, 64), At(970, 172, 360, 64), At(1350, 172, 360, 64) };
 constexpr float kContentT = 276.f / 1080.f, kContentB = 906.f / 1080.f;
 constexpr Rect kDone = At(800, 922, 320, 66);   // as far from the bottom edge as the title is from the top
-constexpr float RowH() { return 90.f / 1080.f; }
-Rect RowRect(int item) { return At(210, 276 + 90.f * RowOf(item), 1500, 90); }
-Rect Widget(int item) { return At(1010, 276 + 90.f * RowOf(item) + 16, 680, 58); }
+// Seven rows of 90 fill the content area; a tab with more has them closer together.
+float RowPitch(int item) { return (std::min)(90.f, 630.f / (std::max)(1, kTabRows[TabOf(item)])); }
+float RowTop(int item) { return 276.f + RowPitch(item) * RowOf(item); }
+Rect RowRect(int item) { return At(210, RowTop(item), 1500, RowPitch(item)); }
+Rect Widget(int item) { return At(1010, RowTop(item) + (RowPitch(item) - 58) / 2, 680, 58); }
 Rect DropItem(int item, int option)
 {
     const Rect w = Widget(item);
@@ -200,7 +216,7 @@ Rect DropItem(int item, int option)
     return { w.l, w.b + option * h, w.r, w.b + (option + 1) * h };
 }
 // Slider track inside the widget: the value text sits at its right.
-Rect Track(int item) { return At(1030, 276 + 90.f * RowOf(item) + 16, 490, 58); }
+Rect Track(int item) { return At(1030, RowTop(item) + (RowPitch(item) - 58) / 2, 490, 58); }
 
 // ---------------------------------------------------------------------------
 // State
@@ -375,7 +391,8 @@ void HandleInput(xr::ControllerInput& c, bool polled)
                 for (int i = 0; i < kTabRows[g_tab]; ++i) {
                     const Rect r = RowRect(ItemAt(i + 1));
                     if (!r.In(u, v)) continue;
-                    const Rect inner{ r.l, r.t + RowH() * 0.2f, r.r, r.b - RowH() * 0.2f };
+                    const float edge = (r.b - r.t) * 0.2f;
+                    const Rect inner{ r.l, r.t + edge, r.r, r.b - edge };
                     hover = (inner.In(u, v) || g_lastHover < 1 || g_lastHover > kTabRows[g_tab]) ? i + 1 : g_lastHover;
                 }
             }
@@ -818,9 +835,10 @@ void Draw(uint8_t* bits, int pitch, int width, int height)
         DrawWidget(im, item, edge);
     }
     if (g_tab == kControls) DrawControls(im, edge);
-    else if (g_resChanged) {
+    else if (g_resChanged || g_viewChanged) {
         const Px done = ToPx(im, kDone);
-        Text(im, "RESOLUTION: RESTART THE GAME TO APPLY", static_cast<int>(210.f / 1920.f * width), done.Cy(), 24, { 255, 220, 90 });
+        Text(im, g_resChanged && g_viewChanged ? "RESTART THE GAME TO APPLY CHANGES" : g_resChanged ?
+                 "RESOLUTION: RESTART THE GAME TO APPLY" : "DESKTOP VIEW: RESTART GAME TO APPLY", static_cast<int>(210.f / 1920.f * width), done.Cy(), 24, { 255, 220, 90 });
     }
     Button(im, ToPx(im, kDone), "DONE", g_focus == DoneFocus(), g_focus == DoneFocus(), 30, edge);
     DrawDropList(im, edge);

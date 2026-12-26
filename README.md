@@ -81,6 +81,8 @@ The mod writes `vr_mod.log` next to `A51.exe` each time you play. Windows may sh
 - **The Menu button doesn't pause:** with Steam Link and SteamVR, press the left stick in and hold it instead.
 - **Steam Link looks choppy.** Try a lower headset refresh rate and check for a forced half-rate frame limit in SteamVR. The mod takes its eye image size from the game's resolution.
 - **Stuttering:** lower the game's resolution. If it stutters mostly when new things appear, delete the `dxvk.enableGraphicsPipelineLibrary` line from `dxvk.conf`. That line avoids a crash seen on an NVIDIA card, so put it back if the game starts crashing.
+- **Recording or streaming:** use a **Window Capture** of `A51.exe` in OBS. Don't minimize the game, or OBS shows black. For a smaller window, set **DESKTOP VIEW** to **WINDOW** in VR SETTINGS, under DISPLAY.
+- **The window on your monitor causes trouble:** close the game and set `MirrorWindow=0` in `vr_mod.ini`. If the line isn't there, add it under `[VR]`. That is the game's real fullscreen.
 - **White outlines or no picture in the headset:** don't force anti-aliasing in your graphics card's control panel.
 - **Your own key bindings are gone:** the controllers need the game's default keys, so the mod puts them back. Yours are kept in `UserInputConfig.before_vr.ini`.
 - **No hands at the start:** copy the `vr_mod_*.ini` files from the zip into the `AREA-51` folder. They hold the hand poses.
@@ -125,7 +127,7 @@ You need Windows, Visual Studio 2022 with *Desktop development with C++*, and an
 Make the release zip:
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\package_release.ps1 -Version 0.9.11
+powershell -ExecutionPolicy Bypass -File .\package_release.ps1
 ```
 
 Or, for development, build only the DLLs. They land in `build\Release`:

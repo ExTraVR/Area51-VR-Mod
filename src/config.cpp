@@ -86,6 +86,16 @@ void LoadConfig()
     g_config.logMatrixFrames   = readInt(L"LogMatrixFrames", 2);
     g_config.statsEveryNFrames = readInt(L"StatsEveryNFrames", 600);
 
+    g_config.mirrorWindow      = std::clamp(readInt(L"MirrorWindow", 2), 0, 2);
+    g_config.mirrorWidth       = readInt(L"MirrorWidth", 0);
+    g_config.mirrorHeight      = readInt(L"MirrorHeight", 0);
+    if (g_config.mirrorWidth <= 0 || g_config.mirrorHeight <= 0)
+        g_config.mirrorWidth = g_config.mirrorHeight = 0;   // automatic
+    else {
+        g_config.mirrorWidth  = std::clamp(g_config.mirrorWidth, 320, 7680);
+        g_config.mirrorHeight = std::clamp(g_config.mirrorHeight, 180, 4320);
+    }
+
     g_config.menuQuad          = readInt(L"MenuScreen", 1) != 0;
     g_config.menuStyle         = readInt(L"MenuStyle", 1) != 0;
     g_config.menuDistance      = readFloat(L"MenuDistance", 3.0f, 0.3f, 20.0f);
@@ -231,6 +241,8 @@ void LoadConfig()
                 g_config.ipdMM > 0.0f ? "" : " (headset)", g_config.lockCamera ? 1 : 0, g_config.lockWorld ? 1 : 0,
                 g_config.pairCharacterPoses ? 1 : 0, g_config.enemyStereo ? 1 : 0,
                 g_config.logMatrixFrames, g_config.statsEveryNFrames);
+    VR_LOG_INFO("Config: MirrorWindow=%d MirrorWidth=%d MirrorHeight=%d",
+                g_config.mirrorWindow, g_config.mirrorWidth, g_config.mirrorHeight);
     VR_LOG_INFO("Config: MenuScreen=%d MenuDistance=%.2f m MenuAngleBelow=%.1f deg MenuTextHeight=%.1f mm/m MenuScale=%.2f",
                 g_config.menuQuad ? 1 : 0, g_config.menuDistance, g_config.menuAngleBelow,
                 g_config.menuTextHeight, g_config.menuScale);

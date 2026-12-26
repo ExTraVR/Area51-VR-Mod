@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.21)
 
-project(A51VRMod VERSION 0.1.151 LANGUAGES C CXX)
+project(A51VRMod VERSION 0.9.18 LANGUAGES C CXX)
 
 # ---------------------------------------------------------------------------
 # Sanity checks: the game (A51.exe) is a 32-bit process, so the proxy
@@ -81,6 +81,8 @@ src/ammo.cpp
     src/menu_font.cpp
     src/menu_style.cpp
     src/comfort.cpp
+    src/mirror_window.cpp
+    src/close_game.cpp
     src/hud_panel.cpp
     src/energy_door.cpp
     src/hall_monitor.cpp
@@ -128,17 +130,16 @@ target_include_directories(a51vr_d3d9 PRIVATE
     ${minhook_SOURCE_DIR}/include
     ${openxr_SOURCE_DIR}/include)
 
-# package_release.ps1 gives public builds their own version (0.9.0; 0.x shows as "beta v0.x"). Everyday builds show the project's.
-set(A51VR_RELEASE_VERSION "" CACHE STRING "Public version shown in the menu; empty = the project version")
+# One version for everyday and public builds: the project's, at the top. 0.x shows as "beta v0.x".
+# package_release.ps1 -Version can override it for one build.
+set(A51VR_RELEASE_VERSION "" CACHE STRING "Version shown instead of the project's; empty = the project version")
 if(A51VR_RELEASE_VERSION)
     set(A51VR_SHOWN_VERSION "v${A51VR_RELEASE_VERSION}")
-    if(A51VR_RELEASE_VERSION MATCHES "^0\\.")
-        set(A51VR_SHOWN_VERSION "beta ${A51VR_SHOWN_VERSION}")
-    endif()
-    set(A51VR_RELEASE_NOTE ", public v${A51VR_RELEASE_VERSION}")
 else()
     set(A51VR_SHOWN_VERSION "v${PROJECT_VERSION}")
-    set(A51VR_RELEASE_NOTE "")
+endif()
+if(A51VR_SHOWN_VERSION MATCHES "^v0\\.")
+    set(A51VR_SHOWN_VERSION "beta ${A51VR_SHOWN_VERSION}")
 endif()
 
 target_compile_definitions(a51vr_d3d9 PRIVATE
@@ -151,7 +152,7 @@ target_compile_definitions(a51vr_d3d9 PRIVATE
     XR_USE_PLATFORM_WIN32
     XR_USE_GRAPHICS_API_D3D11
     A51VR_MENU_VERSION="${A51VR_SHOWN_VERSION}"
-    A51VR_VERSION="hybrid v${PROJECT_VERSION}${A51VR_RELEASE_NOTE}")
+    A51VR_VERSION="${A51VR_SHOWN_VERSION}")
 
 target_compile_options(a51vr_d3d9 PRIVATE
     /utf-8
