@@ -450,6 +450,7 @@ HRESULT DrawIndexedRaw(IDirect3DDevice9* device, D3DPRIMITIVETYPE type, INT base
 
 const char* g_scriptReturn=nullptr;
 bool g_elevatorFilm = false;
+bool g_mcripFilm = false;
 catwalk::Filter g_catwalk, g_deck;
 DWORD g_scriptTimeout=5000;
 DWORD g_skipProbeAt = 0;
@@ -620,6 +621,22 @@ void HandleMovieSkip(xr::ControllerInput& in, bool polled)
     // drawn for another second. Stay on until that picture is gone.
     const bool elevator = xr::IsSteamVR() && (kind>=3 ? _stricmp(cinemaName,"SEQ_BLUSL0_ELEVATOR")==0
                                                       : g_elevatorFilm && stereo::CinemaActive());
+    // Ten rejected camera pairs in 300 frames in this Steam Link shot.
+    // Use the elevator's verified time step only while the named camera
+    // runs. Keep the cut/teleport guard, controls and NPC handling intact.
+    const bool mcrip = xr::IsSteamVR() && kind==3 && !locked && _stricmp(cinemaName,"SEQ_BLUSL1_MCRIP")==0;
+    if (elevator != g_elevatorFilm || mcrip != g_mcripFilm)
+    {
+        if (g_mcripFilm || g_elevatorFilm)
+            VR_LOG_INFO("%s: the world was held still for the right eye in %lu frames%s.",
+                        g_elevatorFilm ? "Elevator" : "SEQ_BLUSL1_MCRIP",
+                        g_filmSteps, g_impactReady ? "" : " (game clock hook unavailable)");
+        g_lockWorldOn = static_cast<unsigned char>((g_lockWorldOn & kLockSetting) | ((elevator || mcrip) ? kLockFilm : 0));
+        g_pairClock = {};
+        g_filmSteps = 0;
+        g_mcripFilm = mcrip;
+        if (mcrip) VR_LOG_INFO("SteamVR film: pairing camera time in SEQ_BLUSL1_MCRIP.");
+    }
     if (elevator != g_elevatorFilm)
     {
         if (elevator)
@@ -654,13 +671,6 @@ void HandleMovieSkip(xr::ControllerInput& in, bool polled)
         }
         g_elevatorFilm = elevator;
         stereo::WatchLift(elevator);
-        g_lockWorldOn = static_cast<unsigned char>((g_lockWorldOn & kLockSetting) | (elevator ? kLockFilm : 0));
-        g_pairClock = {};
-        if (elevator)
-            g_filmSteps = 0;
-        else
-            VR_LOG_INFO("Elevator: the world was held still for the right eye in %lu frames%s.",
-                        g_filmSteps, g_impactReady ? "" : " (game clock hook unavailable)");
     }
     if (kind>=3 && locked)
         kind = 2;

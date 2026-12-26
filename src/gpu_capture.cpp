@@ -195,7 +195,7 @@ struct Bridge {
     }
 
     bool Transfer(Slot& slot,IDirect3DSurface9* source,ID3D11Texture2D* destination,UINT w,UINT h,
-                  bool sideBySide,UINT x) {
+                  bool paired,UINT x,UINT y,UINT layerIndex) {
         ComPtr<InteropTexture> interop;
         VkImage src{};
         VkImageLayout layout{};
@@ -270,8 +270,8 @@ struct Bridge {
         if (result!=VK_SUCCESS) return Fail("Vulkan copy submission");
         slot.pending=true;
         if (FAILED(context->Wait(slot.timeline.Get(),ready))) return Fail("D3D11 producer wait");
-        if (sideBySide)
-            context->CopySubresourceRegion(destination,0,x,0,0,slot.texture.Get(),0,nullptr);
+        if (paired)
+            context->CopySubresourceRegion(destination,layerIndex,x,y,0,slot.texture.Get(),0,nullptr);
         else
             context->CopyResource(destination,slot.texture.Get());
         if (FAILED(context->Signal(slot.timeline.Get(),ready+1))) return Fail("D3D11 consumer signal");
@@ -319,6 +319,17 @@ void Reset() {
     retries=0; retryAt=0;
 }
 
+bool FenceHudDraw() {
+    // The draw follows both copies on this immediate context. Advance the
+    // right-eye timeline to the next even consumer value before Finish.
+    auto& s=bridge.slots[Right];
+    if (!bridge.context || !s.timeline || !s.consumed ||
+        FAILED(bridge.context->Signal(s.timeline.Get(),s.consumed+2))) return false;
+    s.consumed+=2;
+    bridge.context->Flush();
+    return true;
+}
+
 bool Finish(unsigned ms) {
     static const HANDLE event=CreateEventW(nullptr,FALSE,FALSE,nullptr);
     // Not GetTickCount64: it moves in steps of about 16 ms, so an 8 ms wait could end at
@@ -346,16 +357,18 @@ bool Waiting() {
 }
 
 bool Copy(Target target,IDirect3DDevice9* device,IDirect3DSurface9* source,
-          ID3D11Device* xrDevice,ID3D11DeviceContext* context,ID3D11Texture2D* destination,bool sideBySide) {
+          ID3D11Device* xrDevice,ID3D11DeviceContext* context,ID3D11Texture2D* destination,Packing mode) {
     if (bridge.disabled || Waiting() || !device || !source || !xrDevice || !context || !destination ||
         unsigned(target)>=Count) return false;
     D3D11_TEXTURE2D_DESC dst{};
     destination->GetDesc(&dst);
     D3DSURFACE_DESC src{};
-    if (FAILED(source->GetDesc(&src)) || (sideBySide && target!=Left && target!=Right) ||
-        src.Width*(sideBySide?2u:1u)!=dst.Width || src.Height!=dst.Height ||
+    const bool paired=mode!=Packing::Single;
+    if (FAILED(source->GetDesc(&src)) || (paired && target!=Left && target!=Right)) return false;
+    const auto layout=Layout(mode,src.Width,src.Height);
+    if (layout.width!=dst.Width || layout.height!=dst.Height || layout.layers!=dst.ArraySize ||
         (src.Format!=D3DFMT_A8R8G8B8 && src.Format!=D3DFMT_X8R8G8B8) ||
-        src.MultiSampleType!=D3DMULTISAMPLE_NONE || dst.MipLevels!=1 || dst.ArraySize!=1 ||
+        src.MultiSampleType!=D3DMULTISAMPLE_NONE || dst.MipLevels!=1 ||
         dst.SampleDesc.Count!=1 || (dst.Format!=DXGI_FORMAT_B8G8R8A8_UNORM &&
         dst.Format!=DXGI_FORMAT_B8G8R8A8_UNORM_SRGB && dst.Format!=DXGI_FORMAT_B8G8R8A8_TYPELESS)) return false;
     auto& slot=bridge.slots[target];
@@ -363,7 +376,9 @@ bool Copy(Target target,IDirect3DDevice9* device,IDirect3DSurface9* source,
         (slot.width && (slot.width!=src.Width || slot.height!=src.Height))) Release();
     if (bridge.disabled) return false;
     if ((!bridge.owner && !bridge.Init(device,xrDevice,context)) ||
-        !bridge.Transfer(slot,source,destination,src.Width,src.Height,sideBySide,target==Right?src.Width:0)) {
+        !bridge.Transfer(slot,source,destination,src.Width,src.Height,paired,
+                         target==Right?layout.rightX:0, target==Right?layout.rightY:0,
+                         target==Right?layout.rightLayer:0)) {
         const char* why=bridge.failure;
         const auto error=static_cast<unsigned long>(bridge.error);
         const auto removed=static_cast<unsigned long>(xrDevice->GetDeviceRemovedReason());

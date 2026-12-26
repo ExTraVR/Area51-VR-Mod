@@ -9,7 +9,7 @@ try {
     $oldPath = $env:DXVK_LOG_PATH
     try {
         $env:DXVK_LOG_PATH = 'none'
-        & .\build\screen_overlay_test.exe '..\Area 51 Game\AREA-51\d3d9_dxvk.dll'
+        & .\build\screen_overlay_test.exe (Resolve-Path -LiteralPath '..\Area 51 Game\AREA-51\d3d9_dxvk.dll').Path
     } finally { $env:DXVK_LOG_PATH = $oldPath }
     if ($LASTEXITCODE) { throw "Screen overlay test failed with $LASTEXITCODE" }
 }

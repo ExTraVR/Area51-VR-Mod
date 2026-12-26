@@ -3,6 +3,7 @@
 // cost of the old read-back beside it. No game or headset needed.
 #include "../src/gpu_capture.cpp"
 #include "../src/screen_overlay.cpp"
+#include "../src/steam_hud.hpp"
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
@@ -180,9 +181,10 @@ int main(int argc, char** argv)
                     Draw(d.Get(),colour[i],colour[i],1);
                     auto src=frame<2 ? vr::screen_overlay::ProjectFilm(d.Get(),back.Get(),screen) : back.Get();
                     CHECK(src && vr::gpu_capture::Copy(i ? vr::gpu_capture::Right : vr::gpu_capture::Left,
-                        d.Get(),src,dev.Get(),ctx.Get(),joined.Get(),true));
+                        d.Get(),src,dev.Get(),ctx.Get(),joined.Get(),vr::gpu_capture::Packing::SideBySide));
                     CHECK(SUCCEEDED(d->Present(nullptr,nullptr,nullptr,nullptr)));
                 }
+                CHECK(vr::gpu_capture::FenceHudDraw());
                 CHECK(vr::gpu_capture::Finish(500));
                 ctx->CopyResource(snapshot.Get(),joined.Get());
                 D3D11_MAPPED_SUBRESOURCE map{};
@@ -200,6 +202,95 @@ int main(int argc, char** argv)
         CHECK(SUCCEEDED(d->Reset(&pp)));
         std::printf("Pass %d: 12 drawn 4K frames, every pixel exact; device reset ok\n", pass + 1);
     }
+
+    // Real DXVK transfers across the SteamVR 8192-pixel boundary. Check
+    // independently computed coordinates, including the 2x array slice.
+    for (UINT step : {5u,6u,7u,8u,5u}) {
+        using namespace vr::gpu_capture;
+        const UINT w=960*step, h=540*step;
+        const bool array=step==8;
+        const Packing mode=array?Packing::Array:Packing::OverUnder;
+        ComPtr<IDirect3DSurface9> src;
+        CHECK(SUCCEEDED(d->CreateRenderTarget(w,h,D3DFMT_A8R8G8B8,D3DMULTISAMPLE_NONE,0,FALSE,&src,nullptr)));
+        D3D11_TEXTURE2D_DESC out=desc;
+        out.Width=w;
+        out.Height=h;
+        ComPtr<ID3D11Texture2D> snapshot,joined;
+        CHECK(SUCCEEDED(dev->CreateTexture2D(&out,nullptr,&snapshot)));
+        out.Height=array?h:h*2;
+        out.ArraySize=array?2:1;
+        out.Usage=D3D11_USAGE_DEFAULT;
+        out.BindFlags=D3D11_BIND_RENDER_TARGET;
+        out.CPUAccessFlags=0;
+        CHECK(SUCCEEDED(dev->CreateTexture2D(&out,nullptr,&joined)));
+        const DWORD colour[]={0xff017c10u+step,0xffce2020u+step};
+        for(UINT i=0;i<2;++i) {
+            CHECK(SUCCEEDED(d->ColorFill(src.Get(),nullptr,colour[i])));
+            CHECK(!Copy(i?Right:Left,d.Get(),src.Get(),dev.Get(),ctx.Get(),joined.Get(),Packing::SideBySide));
+            CHECK(Copy(i?Right:Left,d.Get(),src.Get(),dev.Get(),ctx.Get(),joined.Get(),mode));
+        }
+        CHECK(Finish(2000));
+        for(UINT i=0;i<2;++i) {
+            const UINT y0=array?0:i*h;
+            const D3D11_BOX box={0,y0,0,w,y0+h,1};
+            ctx->CopySubresourceRegion(snapshot.Get(),0,0,0,0,joined.Get(),array?i:0,&box);
+            D3D11_MAPPED_SUBRESOURCE map{};
+            CHECK(SUCCEEDED(ctx->Map(snapshot.Get(),0,D3D11_MAP_READ,0,&map)));
+            for(UINT y=0;y<h;++y) {
+                const auto row=reinterpret_cast<const DWORD*>(static_cast<BYTE*>(map.pData)+size_t(y)*map.RowPitch);
+                for(UINT x=0;x<w;++x) CHECK(row[x]==colour[i]);
+            }
+            ctx->Unmap(snapshot.Get(),0);
+        }
+        std::printf("PASS: %ux%u per eye, %s, every pixel exact.\n",w,h,array?"array":"vertical");
+        if (step==5) {
+            // At the player's 1.25x preset use a real D3D9 HUD surface, DXVK
+            // transfer and hardware D3D11 draw before handing off the pair.
+            // The asymmetric projection itself is exercised in world.cpp.
+            vr::steam_hud::Panel panel;
+            ComPtr<IDirect3DSurface9> hud;
+            CHECK(SUCCEEDED(d->CreateRenderTarget(1920,1080,D3DFMT_A8R8G8B8,D3DMULTISAMPLE_NONE,0,FALSE,&hud,nullptr)));
+            CHECK(panel.Prepare(dev.Get(),1920,1080,out.Format));
+            const D3D11_VIEWPORT ports[2]={{0,0,float(w),float(h),0,1},{0,float(h),float(w),float(h),0,1}};
+            const UINT slices[2]={0,0};
+            vr::steam_hud::Panel::Strip strips[2][2]{};
+            for (auto& eye : strips) for (int row=0;row<2;++row) {
+                eye[row].top=.5f*row;
+                for (int k=0;k<4;++k) {
+                    auto& p=eye[row].clip[k];
+                    p[0]=(k&1) ? .8f : -.8f;
+                    p[1]=.8f*(1-row-(k>>1));
+                    p[2]=.5f; p[3]=1;
+                }
+            }
+            for (int frame=0;frame<3;++frame) {
+                const DWORD health=frame==1 ? 0xff0000ff : 0xffff0000;
+                const RECT left={0,540,640,1080}, right={1280,540,1920,1080};
+                CHECK(SUCCEEDED(d->ColorFill(hud.Get(),nullptr,0)));
+                CHECK(SUCCEEDED(d->ColorFill(hud.Get(),&left,health)));
+                CHECK(SUCCEEDED(d->ColorFill(hud.Get(),&right,0xff00ff00)));
+                CHECK(Copy(Hud,d.Get(),hud.Get(),dev.Get(),ctx.Get(),panel.image.Get()));
+                for (UINT i=0;i<2;++i) {
+                    CHECK(SUCCEEDED(d->ColorFill(src.Get(),nullptr,colour[i])));
+                    CHECK(Copy(i?Right:Left,d.Get(),src.Get(),dev.Get(),ctx.Get(),joined.Get(),mode));
+                }
+                CHECK(panel.Draw(dev.Get(),ctx.Get(),joined.Get(),out.Format,ports,slices,strips));
+                CHECK(FenceHudDraw() && Finish(2000));
+                for (UINT i=0;i<2;++i) {
+                    const UINT y=i*h+3*h/4;
+                    const D3D11_BOX line={0,y,0,w,y+1,1};
+                    ctx->CopySubresourceRegion(snapshot.Get(),0,0,0,0,joined.Get(),0,&line);
+                    D3D11_MAPPED_SUBRESOURCE map{};
+                    CHECK(SUCCEEDED(ctx->Map(snapshot.Get(),0,D3D11_MAP_READ,0,&map)));
+                    const auto row=static_cast<const DWORD*>(map.pData);
+                    CHECK(row[w/4]==health && row[3*w/4]==0xff00ff00 && row[w/2]==colour[i]);
+                    ctx->Unmap(snapshot.Get(),0);
+                }
+            }
+            std::puts("PASS: changing HUD and transparent centre in both 4800x2700 eyes through DXVK and hardware D3D11.");
+        }
+    }
+    vr::gpu_capture::Reset();
 
     // v0.1.138: a failed setup is retried, with exact pixels afterwards, and gives up
     // for good only after the last retry. A device reset starts over.

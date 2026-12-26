@@ -20,9 +20,12 @@ bool StartScreenShowing() { return false; }
 }
 namespace skip_prompt { void Draw(uint8_t*, int, int, int, int, int, int, bool, float) {} }   // tested in skip_prompt.cpp
 namespace gpu_capture {   // tested in gpu_capture.cpp
-bool Copy(Target, IDirect3DDevice9*, IDirect3DSurface9*, ID3D11Device*, ID3D11DeviceContext*, ID3D11Texture2D*, bool) { return false; }
+bool Copy(Target, IDirect3DDevice9*, IDirect3DSurface9*, ID3D11Device*, ID3D11DeviceContext*, ID3D11Texture2D*, Packing) { return false; }
 void Reset() {}
 static bool ready=true;
+static int hudFences=0;
+static bool hudSignal=true;
+bool FenceHudDraw() { ++hudFences; return hudSignal; }
 bool Finish(unsigned) { return ready; }
 bool Waiting() { return false; }
 }
@@ -462,6 +465,27 @@ static int expectedLayers;
 static int submits;
 static int acquired, released;
 static bool expectJoined;
+static int eyeW=3840, eyeH=2160, rightX=3840, rightY=0;
+static unsigned rightSlice=0;
+static float expectedIPD=.063f;
+static XrResult XRAPI_CALL CreateTest(XrSession,const XrSwapchainCreateInfo* info,XrSwapchain* handle)
+{
+    CHECK(acquired==released && info->width==unsigned(eyeW+rightX) && info->height==unsigned(eyeH+rightY));
+    CHECK(info->arraySize==rightSlice+1 && info->width<=8192 && info->height<=8192);
+    *handle=3;
+    return XR_SUCCESS;
+}
+static XrResult XRAPI_CALL DestroyTest(XrSwapchain handle)
+{
+    CHECK(handle==3 && acquired==released);
+    return XR_SUCCESS;
+}
+static XrResult XRAPI_CALL ImagesTest(XrSwapchain handle,uint32_t capacity,uint32_t* count,XrSwapchainImageBaseHeader*)
+{
+    CHECK(handle==3 && (capacity==0 || capacity==3));
+    *count=3;
+    return XR_SUCCESS;
+}
 static XrResult XRAPI_CALL AcquireTest(XrSwapchain handle,const XrSwapchainImageAcquireInfo*,uint32_t* index)
 {
     CHECK(handle==3 && acquired==released);
@@ -494,12 +518,22 @@ static XrResult XRAPI_CALL Inspect(XrSession,const XrFrameEndInfo* end)
         for (int i=0;i<2;++i) {
             const auto& image=layer->views[i].subImage;
             CHECK(image.swapchain==(expectJoined ? 3 : g_swapchains[i].handle));
-            CHECK(image.imageRect.offset.x==(expectJoined?i*3840:0) && image.imageRect.offset.y==0);
-            CHECK(image.imageRect.extent.width==3840 && image.imageRect.extent.height==2160);
+            CHECK(image.imageRect.offset.x==(expectJoined?i*rightX:0));
+            CHECK(image.imageRect.offset.y==(expectJoined?i*rightY:0));
+            CHECK(image.imageArrayIndex==(expectJoined?i*rightSlice:0));
+            CHECK(image.imageRect.extent.width==eyeW && image.imageRect.extent.height==eyeH);
             CHECK(std::memcmp(&layer->views[i].fov,&g_views[i].fov,sizeof(XrFovf))==0);
         }
-        CHECK(std::fabs(layer->views[1].pose.position.x-layer->views[0].pose.position.x-
-                        (g_steamVR ? .0663f : .063f))<1e-6f);
+        CHECK(std::fabs(layer->views[1].pose.position.x-layer->views[0].pose.position.x-expectedIPD)<1e-6f);
+        for (int i=1;i<expectedLayers;++i) {
+            CHECK(end->layers[i]->type==XR_TYPE_COMPOSITION_LAYER_QUAD);
+            const auto* hud=reinterpret_cast<const XrCompositionLayerQuad*>(end->layers[i]);
+            CHECK(hud->space==(expectedLayers==2 ? g_aimSpaces[1] : g_viewSpace));
+            CHECK(hud->eyeVisibility==XR_EYE_VISIBILITY_BOTH && hud->subImage.swapchain==g_hudSwapchain.handle);
+            CHECK(hud->subImage.imageRect.extent.width==1920);
+            CHECK(hud->subImage.imageRect.extent.height==(expectedLayers==2 ? 1080 : 540));
+            CHECK(hud->subImage.imageRect.offset.y==(expectedLayers==3 && i==1 ? 540 : 0));
+        }
         return XR_SUCCESS;
     }
     for(int i=0;i<expectedLayers;++i) {
@@ -523,6 +557,108 @@ static void Submit(bool left,bool right,int layers)
     expectedLayers=layers;
     EndFrame();
     CHECK(submits==before+1 && !FrameBegun());
+}
+static void FrontPanel()
+{
+    // Use real D3D11 shaders with the test headset's asymmetric FOV, even
+    // without a headset. The two rows and each side must be distinguishable.
+    using Microsoft::WRL::ComPtr;
+    CHECK(SUCCEEDED(D3D11CreateDevice(nullptr,D3D_DRIVER_TYPE_WARP,nullptr,0,nullptr,0,
+                                    D3D11_SDK_VERSION,&g_d3d11,nullptr,&g_d3d11Context)));
+    const auto format=DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
+    g_swapchainFormat=format;
+    CHECK(g_frontHud.Prepare(g_d3d11,160,96,format));
+    std::vector<DWORD> pixels(160*96,0);
+    for(int y=4;y<92;++y) for(int x=4;x<156;++x) {
+        if (y<40) pixels[y*160+x]=0xff0000ff;
+        if (y>=60 && x<68) pixels[y*160+x]=0xffff0000;
+        if (y>=60 && x>92) pixels[y*160+x]=0xff00ff00;
+    }
+    g_d3d11Context->UpdateSubresource(g_frontHud.image.Get(),0,nullptr,pixels.data(),160*4,0);
+    g_frontHud.draws=44; // exercise the asynchronous pixel check
+    g_hudReady=g_frontHud.direct=true;
+    const int start=gpu_capture::hudFences;
+    // A separate-eye frame between upload and submission must not switch
+    // the next valid pair back to the SteamVR overlay.
+    expectJoined=false;
+    g_hudTick=GetTickCount();
+    Submit(true,true,1);
+    CHECK(g_hudReady && !g_frontHud.disabled && gpu_capture::hudFences==start);
+    expectJoined=true;
+    eyeW=640; eyeH=360;
+    for (int mode=0;mode<3;++mode) {
+        rightX=mode==0 ? eyeW:0;
+        rightY=mode==1 ? eyeH:0;
+        rightSlice=mode==2 ? 1:0;
+        auto& limits=g_systemProps.graphicsProperties;
+        limits.maxSwapchainImageWidth=mode==0?1280:640;
+        limits.maxSwapchainImageHeight=mode==2?360:720;
+        // A resize forces the same layout selection the real preset uses.
+        DestroySwapchain(g_stereoImage.chain);
+        g_stereoImage={};
+        D3D11_TEXTURE2D_DESC d{};
+        d.Width=eyeW+rightX; d.Height=eyeH+rightY; d.ArraySize=1+rightSlice;
+        d.MipLevels=d.SampleDesc.Count=1;
+        d.Format=DXGI_FORMAT_B8G8R8A8_TYPELESS; d.BindFlags=D3D11_BIND_RENDER_TARGET;
+        ComPtr<ID3D11Texture2D> eyes,read;
+        CHECK(SUCCEEDED(g_d3d11->CreateTexture2D(&d,nullptr,&eyes)));
+        std::vector<DWORD> background(d.Width*d.Height,0xff232323);
+        for(UINT j=0;j<d.ArraySize;++j)
+            g_d3d11Context->UpdateSubresource(eyes.Get(),j,nullptr,background.data(),4*d.Width,0);
+        d.Usage=D3D11_USAGE_STAGING; d.BindFlags=0; d.CPUAccessFlags=D3D11_CPU_ACCESS_READ;
+        CHECK(SUCCEEDED(g_d3d11->CreateTexture2D(&d,nullptr,&read)));
+        CHECK(AcquireStereoImage(0,eyeW,eyeH));
+        g_stereoImage.chain.images[0].texture=eyes.Get();
+        g_stereoImage.written=3;
+        g_hudTick=GetTickCount();
+        Submit(true,true,1);
+        CHECK(gpu_capture::hudFences==start+1+mode && !g_frontHud.disabled);
+        g_d3d11Context->CopyResource(read.Get(),eyes.Get());
+        for (int i=0;i<2;++i) {
+            D3D11_MAPPED_SUBRESOURCE map{};
+            CHECK(SUCCEEDED(g_d3d11Context->Map(read.Get(),i*rightSlice,D3D11_MAP_READ,0,&map)));
+            int left=0,right=0,top=0,clear=0,minPanel=eyeH,maxText=0;
+            for(int y=0;y<eyeH;++y) {
+                auto row=reinterpret_cast<const DWORD*>(static_cast<const BYTE*>(map.pData)+(i*rightY+y)*map.RowPitch)+i*rightX;
+                for(int x=0;x<eyeW;++x) {
+                    if (row[x]==0xffff0000) {++left; minPanel=(std::min)(y,minPanel);}
+                    if (row[x]==0xff00ff00) {++right; minPanel=(std::min)(y,minPanel);}
+                    if (row[x]==0xff0000ff) {++top; maxText=(std::max)(y,maxText);}
+                    if (row[x]==0xff232323) ++clear;
+                }
+            }
+            std::printf("Layout %d eye %d, health %d ammo %d text %d background %d, health starts %d text ends %d\n",
+                        mode,i,left,right,top,clear,minPanel,maxText);
+            CHECK(left>500 && right>500 && top>500 && clear>eyeW*eyeH/2);
+            CHECK(minPanel>maxText && minPanel>eyeH/3 && maxText<eyeH*2/3);
+            g_d3d11Context->Unmap(read.Get(),i*rightSlice);
+        }
+        if (mode==2) {
+            CHECK(AcquireStereoImage(0,eyeW,eyeH));
+            g_stereoImage.written=3;
+            g_hudTick=GetTickCount()-301;
+            Submit(true,true,1);
+            CHECK(gpu_capture::hudFences==start+3);
+            CHECK(AcquireStereoImage(0,eyeW,eyeH));
+            g_stereoImage.written=3;
+            g_hudTick=GetTickCount();
+            gpu_capture::hudSignal=false;
+            Submit(true,true,0);
+            gpu_capture::hudSignal=true;
+            CHECK(!g_hudReady && g_frontHud.disabled && acquired==released);
+        }
+    }
+    CHECK(g_frontHud.left && g_frontHud.right);
+    DestroySwapchain(g_stereoImage.chain);
+    g_stereoImage={};
+    g_frontHud={};
+    g_d3d11Context->Release(); g_d3d11Context=nullptr;
+    g_d3d11->Release(); g_d3d11=nullptr;
+    g_systemProps.graphicsProperties.maxSwapchainImageWidth=g_systemProps.graphicsProperties.maxSwapchainImageHeight=8192;
+    g_hudReady=false;
+    eyeW=rightX=3840; eyeH=2160; rightY=rightSlice=0;
+    std::puts("PASS: real D3D11 HUD text, health, ammo, clear background and pixel checks in both eyes, all three layouts.");
+    std::puts("PASS: transient separate eyes recover, expired HUD skipped and failed HUD signal discards the pair.");
 }
 static void SteamFilm()
 {
@@ -552,19 +688,29 @@ static void SteamFilm()
     CHECK(FilmScreenForEye(flat,{2.87f,1.61f},turn,3840,2160,clipped) && !clipped.count);
     g_frameBegun=true;
     CHECK(GetEyePoses(poses));
+    CHECK(!testConfig.steamVRHeadsetIPD && testConfig.ipdMM==63);
+    testConfig.steamVRHeadsetIPD=true;
+    expectedIPD=.0663f;
     SetEyePoses(poses,true);
     Submit(true,true,1);
+    testConfig.steamVRHeadsetIPD=false;
+    expectedIPD=.063f;
+    SetEyePoses(poses,true);
+    CHECK(std::fabs(FilmView(1).pose.position.x-FilmView(0).pose.position.x-.063f)<1e-6f);
+    CHECK(std::fabs(g_views[1].pose.position.x-g_views[0].pose.position.x-.0663f)<1e-6f);
     p_xrAcquireSwapchainImage=&AcquireTest;
     p_xrWaitSwapchainImage=&WaitTest;
     p_xrReleaseSwapchainImage=&ReleaseTest;
-    g_stereoImage.chain.handle=3;
-    g_stereoImage.chain.width=7680;
-    g_stereoImage.chain.height=2160;
+    p_xrCreateSwapchain=&CreateTest;
+    p_xrDestroySwapchain=&DestroyTest;
+    p_xrEnumerateSwapchainImages=&ImagesTest;
+    auto& limits=g_systemProps.graphicsProperties;
+    limits.maxSwapchainImageWidth=limits.maxSwapchainImageHeight=8192;
     auto capture=[](bool right) {
-        CHECK(AcquireStereoImage(0,3840,2160));
+        CHECK(AcquireStereoImage(0,eyeW,eyeH));
         g_stereoImage.written=1;
         if (right) {
-            CHECK(AcquireStereoImage(1,3840,2160));
+            CHECK(AcquireStereoImage(1,eyeW,eyeH));
             g_stereoImage.written|=2;
         }
         CHECK(acquired==released+1);
@@ -595,21 +741,64 @@ static void SteamFilm()
     Submit(true,true,0);
     gpu_capture::ready=true;
     CHECK(acquired==6 && released==6);
+    for (int step : {2,3,4,5,6,7,8,5,4}) {
+        eyeW=step*960;
+        eyeH=step*540;
+        rightX=step<=4 ? eyeW : 0;
+        rightY=step>4 && step<8 ? eyeH : 0;
+        rightSlice=step==8 ? 1 : 0;
+        capture(true);
+        Submit(true,true,1);
+        CHECK(!g_stereoImage.disabled && acquired==released);
+        if(step==5) {
+            stereo::SetCinema(true);
+            SetCinemaMode(true);
+            g_projectedFilm[0]=g_projectedFilm[1]=true;
+            capture(true);
+            Submit(true,true,1);
+            g_projectedFilm[0]=g_projectedFilm[1]=false;
+            stereo::SetCinema(false);
+            SetCinemaMode(false);
+            capture(false);
+            CHECK(!AcquireStereoImage(1,3840,2160));
+            Submit(true,false,0);
+            capture(true);
+            Submit(true,true,1);
+        }
+    }
+    std::puts("PASS: all 7 resolution presets, 8192 cap, mid-pair resize and 63 mm through film and gameplay.");
     expectJoined=false;
-    g_systemProps.graphicsProperties.maxSwapchainImageWidth=6400;
-    CHECK(!AcquireStereoImage(0,3840,2160));
+    CHECK(!AcquireStereoImage(0,9000,2160) && g_stereoImage.disabled);
+    Submit(false,false,0);
+    expectJoined=true;
+    capture(true);
     Submit(true,true,1);
+    FrontPanel();
+    expectJoined=false;
+    DestroySwapchain(g_stereoImage.chain);
     g_stereoImage={};
-    g_systemProps.graphicsProperties.maxSwapchainImageWidth=0;
+    limits.maxSwapchainImageWidth=limits.maxSwapchainImageHeight=0;
     std::puts("PASS: one acquire/release for two SteamVR views, interrupted pair discarded, size fallback.");
     const float lens=.77f;
     CHECK(cull::FilmTangent(lens,4.6f,10,1,true)>=lens+.5f);
     CHECK(cull::FilmTangent(lens,4.6f,10,1,false)<1.1f);
     CHECK(cull::FilmTangent(lens,4.6f,0,1,true)==4.6f);
+    g_hudSwapchain.handle=9; g_hudSwapchain.width=1920; g_hudSwapchain.height=1080;
+    g_viewSpace=8; g_hudReady=true; g_hudTick=GetTickCount();
+    Submit(true,true,3); // SteamVR separate-eye fallback
+    testConfig.hudPosition=1; g_aimSpaces[1]=7;
+    Submit(true,true,2);
+    testConfig.hudPosition=0; g_aimSpaces[1]=XR_NULL_HANDLE;
+    std::puts("PASS: SteamVR fallback keeps both HUD quads and wrist mode keeps its hand space.");
     g_steamVR=false;
+    CHECK(!AcquireStereoImage(0,4800,2700));
     SetEyePoses(poses,false);
+    Submit(true,true,3);
+    g_hudTick-=301;
     Submit(true,true,1);
-    std::puts("PASS: SteamVR film, clipped screen, interrupted pairs and stereo return at 66.3 mm, VDXR still 63 mm.");
+    g_hudReady=false; g_hudSwapchain={}; g_viewSpace=XR_NULL_HANDLE;
+    std::puts("PASS: Virtual Desktop keeps both original HUD overlays and hides expired panels.");
+    std::puts("PASS: SteamVR headset override at 66.3 mm, default 63 mm, VDXR still 63 mm.");
 }
 static void Layers()
 {

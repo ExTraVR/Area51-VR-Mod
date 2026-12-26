@@ -75,8 +75,8 @@ void LoadConfig()
     g_config.eyeCheck          = readInt(L"SaveEyePictures", 0) != 0;   // renamed: installs that kept EyeCheck=1 stop saving (each save cost a hitch)
     g_config.worldScale        = readFloat(L"WorldScale", 1.0f, 0.01f, 100.0f);
     g_config.ipdMM             = readFloat(L"IPD", 63.0f, 0.0f, 100.0f);
-    // An update keeps the old ini. Preserve any custom spacing in it.
-    g_config.steamVRHeadsetIPD = readInt(L"SteamVRHeadsetIPD", g_config.ipdMM == 63.f ? 1 : 0) != 0;
+    // Older files without this key use IPD too. Keep explicit headset overrides.
+    g_config.steamVRHeadsetIPD = readInt(L"SteamVRHeadsetIPD", 0) != 0;
     g_config.lockCamera        = readInt(L"LockCameraBetweenEyes", 1) != 0;
     g_config.lockWorld         = readInt(L"LockWorldBetweenEyes", 0) != 0;   // off: v0.1.39 test broke ragdolls and player physics
     // Keep the original INI key. Never stack NPC replay with legacy pose pairing, which affected weapon meshes.

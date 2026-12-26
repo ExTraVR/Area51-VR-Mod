@@ -1421,9 +1421,9 @@ void SetEyePoses(const EyePose eyes[2], bool steamVR)
     }
 }
 
-bool RenderEyePosition(int eye, float position[3])
+bool RenderEyePosition(int eye, float position[3], bool projectedFilm)
 {
-    if (!g.active || !g.posesValid || g.cinema || eye < 0 || eye > 1)
+    if (!g.active || !g.posesValid || (g.cinema && !projectedFilm) || eye < 0 || eye > 1)
         return false;
     std::memcpy(position, g.eyes[eye].positionMetres, sizeof(g.eyes[eye].positionMetres));
     return true;

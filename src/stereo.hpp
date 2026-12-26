@@ -31,7 +31,7 @@ namespace stereo {
 
 void SetEyePoses(const EyePose eyes[2], bool steamVR = false);
 // OpenXR LOCAL metres, including the configured IPD, before world scaling.
-bool RenderEyePosition(int eye, float position[3]);
+bool RenderEyePosition(int eye, float position[3], bool projectedFilm = false);
 void InvalidatePoses();
 
 // Called once per presented frame (frame boundary).

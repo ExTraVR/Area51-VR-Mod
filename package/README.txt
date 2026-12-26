@@ -102,6 +102,14 @@ PLAY
    Open VR SETTINGS there for comfort, display and weapon options, including
    seated or standing play and snap or smooth turning.
 
+With Steam Link, turn SHOW HUD on and set HUD POSITION to IN FRONT to see
+health and ammo in both eye images. The wrist HUD and Virtual Desktop with
+VDXR keep their existing overlays.
+
+SteamVR now follows IPD in vr_mod.ini for gameplay and films (default 63 mm).
+An update keeps your settings. If SteamVRHeadsetIPD=1 is already in the
+file, SteamVR uses headset spacing. Set it to 0 to use IPD and restart.
+
 
 CONTROLS
 --------

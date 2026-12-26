@@ -89,13 +89,19 @@ The mod writes `vr_mod.log` next to `A51.exe` each time you play. Windows may sh
 - **Your own key bindings are gone:** the controllers need the game's default keys, so the mod puts them back. Yours are kept in `UserInputConfig.before_vr.ini`.
 - **No hands at the start:** copy the `vr_mod_*.ini` files from the zip into the `AREA-51` folder. They hold the hand poses.
 
+### Steam Link HUD and stereo
+
+In **VR SETTINGS**, turn **SHOW HUD** on and choose **IN FRONT** for **HUD POSITION**. With Steam Link, the mod draws the panel directly into both eye images when it can submit them together. The wrist HUD and Virtual Desktop with VDXR keep their existing overlays.
+
+SteamVR can now receive both eyes together at higher resolution scales. If the images are too wide side by side, the mod stacks them vertically or uses two layers of the same image. It falls back to separate images when needed. Busy scenes can still stutter.
+
 ### Eye spacing
 
 These options are in the `[VR]` section of `vr_mod.ini`. Restart the game after editing.
 
 | Setting | Effect |
 |---|---|
-| `SteamVRHeadsetIPD=1` | Use the eye spacing SteamVR reports for the film cameras and gameplay. Set to 0 to follow `IPD`. Updates preserve a custom IPD in older files. |
+| `SteamVRHeadsetIPD=0` | SteamVR uses `IPD` for gameplay and films. Set this to 1 to use the reported headset spacing in SteamVR. Updates preserve an existing 1. Change it to 0 to use the new default. |
 | `IPD=63` | Eye spacing in millimetres for VDXR and for SteamVR with the option above disabled. Use 0 to follow the headset. |
 
 ## Uninstall

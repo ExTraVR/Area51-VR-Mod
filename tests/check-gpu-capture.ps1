@@ -8,7 +8,7 @@ try {
     $oldPath=$env:DXVK_LOG_PATH; $oldLevel=$env:DXVK_LOG_LEVEL
     try {
         $env:DXVK_LOG_PATH='none'; $env:DXVK_LOG_LEVEL='warn'
-        & .\build\gpu_capture_test.exe '..\Area 51 Game\AREA-51\d3d9_dxvk.dll'
+        & .\build\gpu_capture_test.exe (Resolve-Path -LiteralPath '..\Area 51 Game\AREA-51\d3d9_dxvk.dll').Path
     } finally { $env:DXVK_LOG_PATH=$oldPath; $env:DXVK_LOG_LEVEL=$oldLevel }
     if ($LASTEXITCODE) { throw "GPU capture test failed with $LASTEXITCODE" }
 } finally { Pop-Location }

@@ -5,6 +5,7 @@
 #include "log.hpp"
 #include "movies.hpp"
 #include "screen_overlay.hpp"
+#include "steam_hud.hpp"
 #include "pacing.hpp"
 #include "eye_pair.hpp"
 #include "skip_prompt.hpp"
@@ -128,20 +129,24 @@ struct EyeSwapchain
     XrSwapchain                            handle = XR_NULL_HANDLE;
     int32_t                                width  = 0;
     int32_t                                height = 0;
+    uint32_t                               layers = 1;
     std::vector<XrSwapchainImageD3D11KHR>  images;
 };
 EyeSwapchain g_swapchains[2];
-// SteamVR reads two non-overlapping rectangles of one acquired image.
+// SteamVR reads two non-overlapping regions or array layers of one image.
 // Keep ownership from the left copy through the right copy and its fence.
 struct StereoImage
 {
     EyeSwapchain chain;
+    int32_t eyeWidth = 0, eyeHeight = 0;
+    gpu_capture::Packing packing = gpu_capture::Packing::Single;
     uint32_t index = 0;
     unsigned written = 0;
-    bool held = false, disabled = false;
+    bool held = false, disabled = false, logged = false;
 } g_stereoImage;
 EyeSwapchain g_menuSwapchain;
 EyeSwapchain g_hudSwapchain;            // HUD panel (hud_panel.cpp)
+steam_hud::Panel g_frontHud;
 XrSpace      g_viewSpace = XR_NULL_HANDLE;
 bool         g_hudReady = false;
 DWORD        g_pointerOffSince = 0;   // when the menu pointer hand left the panel
@@ -228,6 +233,8 @@ float HeldY() { return g_steamVR ? g_eyeLockY : 0.0f; }
 XrPosef Handed(XrPosef pose) { pose.position.y += HeldY(); return pose; }
 double             g_paceWaitMs = 0.0, g_paceBegun = 0.0;   // this frame's xrWaitFrame, and when drawing began
 unsigned           g_hitchesLogged = 0;
+double             g_lastSteamSubmitMs = 0;
+unsigned long long g_lastSteamEmpty = 0;
 double NowMs()
 {
     LARGE_INTEGER t, f;
@@ -475,13 +482,15 @@ void DestroySwapchains()
         DestroySwapchain(swapchain);
     DestroySwapchain(g_menuSwapchain);
     DestroySwapchain(g_hudSwapchain);
+    g_frontHud = {};
     g_hudReady = false;
 }
 
 // (Re)creates `swapchain` if its size differs from width x height.
-bool EnsureSwapchain(EyeSwapchain& swapchain, int32_t width, int32_t height, const char* name)
+bool EnsureSwapchain(EyeSwapchain& swapchain, int32_t width, int32_t height, const char* name, uint32_t layers = 1)
 {
-    if (swapchain.handle != XR_NULL_HANDLE && swapchain.width == width && swapchain.height == height)
+    if (swapchain.handle != XR_NULL_HANDLE && swapchain.width == width && swapchain.height == height &&
+        swapchain.layers == layers)
         return true;
 
     DestroySwapchain(swapchain);
@@ -503,12 +512,13 @@ bool EnsureSwapchain(EyeSwapchain& swapchain, int32_t width, int32_t height, con
     info.width       = static_cast<uint32_t>(width);
     info.height      = static_cast<uint32_t>(height);
     info.faceCount   = 1;
-    info.arraySize   = 1;
+    info.arraySize   = layers;
     info.mipCount    = 1;
 
     VR_XR_CHECK(p_xrCreateSwapchain(g_session, &info, &swapchain.handle));
     swapchain.width  = width;
     swapchain.height = height;
+    swapchain.layers = layers;
 
     uint32_t imageCount = 0;
     VR_XR_CHECK(p_xrEnumerateSwapchainImages(swapchain.handle, 0, &imageCount, nullptr));
@@ -1326,20 +1336,43 @@ bool CanCopyOnGpu()
 void SeparateEyes(const char* reason)
 {
     if (!g_stereoImage.disabled)
-        VR_LOG_WARN("SteamVR stereo: %s. Using separate eye images until device reset.", reason);
+        VR_LOG_WARN("SteamVR stereo: %s. Using separate eyes at %dx%d until resize or device reset.",
+                    reason, g_stereoImage.eyeWidth, g_stereoImage.eyeHeight);
     g_stereoImage.disabled = true;
 }
 
 bool AcquireStereoImage(int eye, int32_t w, int32_t h)
 {
+    using gpu_capture::Packing;
     auto& s = g_stereoImage;
-    if (!g_steamVR || s.disabled || !GetConfig().enableStereo) return false;
+    if (!g_steamVR || !GetConfig().enableStereo || w<=0 || h<=0) return false;
     if (eye == 1)
-        return s.held && s.written == 1 && s.chain.width == 2*w && s.chain.height == h;
+        return s.held && !s.disabled && s.written == 1 && s.eyeWidth == w && s.eyeHeight == h;
     if (eye != 0 || s.held) return false;
-    const auto limit = g_systemProps.graphicsProperties.maxSwapchainImageWidth;
-    if ((limit && 2u * w > limit) || !EnsureSwapchain(s.chain, 2*w, h, "combined stereo"))
+    if (s.eyeWidth != w || s.eyeHeight != h)
     {
+        // Choose only at a pair boundary. At the observed 8192x8192 limit
+        // 1.25x through 1.75x fit vertically. At 2x use one slice per eye.
+        s.eyeWidth = w;
+        s.eyeHeight = h;
+        s.disabled = s.logged = false;
+        const auto& limits = g_systemProps.graphicsProperties;
+        const auto maxW = limits.maxSwapchainImageWidth;
+        const auto maxH = limits.maxSwapchainImageHeight;
+        if ((maxW && uint32_t(w)>maxW) || (maxH && uint32_t(h)>maxH))
+        {
+            SeparateEyes("a single eye exceeds the runtime limit");
+            return false;
+        }
+        if (!maxW || uint32_t(w)<=maxW/2) s.packing = Packing::SideBySide;
+        else if (!maxH || uint32_t(h)<=maxH/2) s.packing = Packing::OverUnder;
+        else s.packing = Packing::Array;
+    }
+    if (s.disabled) return false;
+    const auto layout = gpu_capture::Layout(s.packing,w,h);
+    if (!EnsureSwapchain(s.chain,layout.width,layout.height,"combined stereo",layout.layers))
+    {
+        DestroySwapchain(s.chain);
         SeparateEyes("the runtime did not accept the combined image size");
         return false;
     }
@@ -1376,10 +1409,15 @@ bool ReleaseStereoImage()
 
 XrSwapchainSubImage EyeImage(int eye)
 {
-    const bool joined = g_stereoImage.held && g_stereoImage.written == 3;
-    const auto& chain = joined ? g_stereoImage.chain : g_swapchains[eye];
-    const int32_t width = joined ? chain.width/2 : chain.width;
-    return { chain.handle, { { joined ? eye*width : 0, 0 }, { width, chain.height } }, 0 };
+    const auto& s = g_stereoImage;
+    if (s.held && s.written == 3)
+    {
+        const auto layout = gpu_capture::Layout(s.packing,s.eyeWidth,s.eyeHeight);
+        return { s.chain.handle, { { eye ? int32_t(layout.rightX) : 0, eye ? int32_t(layout.rightY) : 0 },
+                                  { s.eyeWidth,s.eyeHeight } }, eye ? layout.rightLayer : 0u };
+    }
+    const auto& chain = g_swapchains[eye];
+    return { chain.handle, { {0,0}, {chain.width,chain.height} }, 0 };
 }
 
 // Put the same stationary cinema screen in each tracked eye. This keeps
@@ -1429,6 +1467,17 @@ bool FilmScreenForEye(const XrPosef& panel, XrExtent2Df size, const XrView& eye,
     return true;
 }
 
+// Project the SteamVR film screen and submit its pose using the same
+// adjusted eyes as gameplay. The raw tracking views stay untouched.
+XrView FilmView(int eye)
+{
+    XrView view = g_views[eye];
+    float position[3];
+    if (g_steamVR && stereo::RenderEyePosition(eye,position,true))
+        view.pose.position = {position[0],position[1],position[2]};
+    return view;
+}
+
 bool CaptureInto(IDirect3DDevice9* device, int target)
 {
     if (!ShouldRender() || target < 0 || target > kMenuTarget)
@@ -1460,6 +1509,17 @@ bool CaptureInto(IDirect3DDevice9* device, int target)
         return false;
     }
 
+    if (g_steamVR && target == 1 && g_eyeCaptured[0] && (desc.Width != g_screenWidth || desc.Height != g_screenHeight))
+    {
+        // Leave release to EndFrame. Never mix dimensions or replace the
+        // first eye's swapchain while the second eye is being captured.
+        g_eyeCaptured[0] = g_eyeCaptured[1] = false;
+        backBuffer->Release();
+        static bool logged = false;
+        if (!logged) VR_LOG_INFO("Stereo: resolution changed between eyes. Skipping this pair.");
+        logged = true;
+        return false;
+    }
     g_screenWidth  = desc.Width;
     g_screenHeight = desc.Height;
 
@@ -1487,7 +1547,7 @@ bool CaptureInto(IDirect3DDevice9* device, int target)
     {
         if (!g_menuPlaced) PlaceMenu(desc.Width, desc.Height);
         screen_overlay::FilmScreen panel;
-        IDirect3DSurface9* projected = FilmScreenForEye(g_menuPose, g_menuSize, g_views[target], desc.Width, desc.Height, panel)
+        IDirect3DSurface9* projected = FilmScreenForEye(g_menuPose, g_menuSize, FilmView(target), desc.Width, desc.Height, panel)
             ? screen_overlay::ProjectFilm(device, backBuffer, panel) : nullptr;
         if (projected)
             source = projected;
@@ -1504,7 +1564,7 @@ bool CaptureInto(IDirect3DDevice9* device, int target)
     {
         auto& s = g_stereoImage;
         copied = s.index < s.chain.images.size() &&
-                 gpu_capture::Copy(slot, device, source, g_d3d11, g_d3d11Context, s.chain.images[s.index].texture, true);
+                 gpu_capture::Copy(slot, device, source, g_d3d11, g_d3d11Context, s.chain.images[s.index].texture, s.packing);
         if (copied) s.written |= 1u << target;
         else SeparateEyes("a combined eye copy failed");
     }
@@ -1683,9 +1743,32 @@ void ClearHud() { g_hudReady = false; }
 
 bool UploadHud(IDirect3DDevice9* device, IDirect3DSurface9* surface, IDirect3DSurface9* readback, int width, int height)
 {
-    if (!device || !surface || !readback || width <= 0 || height <= 0 || !ShouldRender() ||
-        !EnsureSwapchain(g_hudSwapchain, width, height, "HUD panel"))
+    if (!device || !surface || !readback || width <= 0 || height <= 0 || !ShouldRender())
         return false;
+    // Steam Link can accept both head-locked overlays without showing the
+    // health/ammo row. Keep the panel private until the stereo pair is ready.
+    // VDXR, wrist HUDs and separate-eye fallback still use the XR quads.
+    if (g_frontHud.direct) g_hudReady = false;  // A failed route change must not resurrect an old quad.
+    g_frontHud.direct = false;
+    if (g_steamVR && GetConfig().hudPosition == 0 && GetConfig().enableStereo &&
+        !g_stereoImage.disabled && !g_frontHud.disabled && CanCopyOnGpu())
+    {
+        if (g_frontHud.Prepare(g_d3d11,width,height,static_cast<DXGI_FORMAT>(g_swapchainFormat)) &&
+            gpu_capture::Copy(gpu_capture::Hud,device,surface,g_d3d11,g_d3d11Context,g_frontHud.image.Get()))
+        {
+            g_frontHud.direct = g_hudReady = true;
+            g_hudTick = GetTickCount();
+            return true;
+        }
+        // A temporary DXVK setup failure also puts the eyes on readback.
+        // Retry the private panel when the eye transfer recovers.
+        if (!gpu_capture::Waiting())
+        {
+            g_frontHud.disabled = true;
+            VR_LOG_WARN("SteamVR HUD: private panel unavailable. Using the original overlays until device reset.");
+        }
+    }
+    if (!EnsureSwapchain(g_hudSwapchain, width, height, "HUD panel")) return false;
     if (CanCopyOnGpu() && CopyOnGpu(device, surface, g_hudSwapchain, gpu_capture::Hud))
     {
         g_hudReady = true;
@@ -1972,6 +2055,59 @@ void PulseClick()
         Pulse(g_pointerHand, 0.5f, 25000000);
 }
 
+// The two original front quads share a head-relative plane. Project each
+// with the exact pose, FOV, viewport and slice submitted for that eye.
+static bool DrawFrontHud(const XrCompositionLayerProjectionView (&eyes)[2],
+                         const XrCompositionLayerQuad& top, const XrCompositionLayerQuad& bottom)
+{
+    using namespace DirectX;
+    auto& s = g_stereoImage;
+    if (!s.held || s.written != 3 || s.index >= s.chain.images.size()) return false;
+    const auto& a = eyes[0].pose;
+    const auto& b = eyes[1].pose;
+    const auto centre = XMVectorSet(.5f*(a.position.x+b.position.x),.5f*(a.position.y+b.position.y),
+                                    .5f*(a.position.z+b.position.z),0);
+    auto quat = [](XrQuaternionf q) { return XMVectorSet(q.x,q.y,q.z,q.w); };
+    const auto facing = XMQuaternionSlerp(quat(a.orientation),quat(b.orientation),.5f);
+    steam_hud::Panel::Strip strips[2][2]{};
+    D3D11_VIEWPORT port[2]{};
+    UINT slice[2]{};
+    for (int i=0; i<2; ++i)
+    {
+        const auto& rect = eyes[i].subImage.imageRect;
+        const int w=rect.extent.width, h=rect.extent.height;
+        if (w<=0 || h<=0) return false;
+        port[i] = {float(rect.offset.x),float(rect.offset.y),float(w),float(h),0.f,1.f};
+        slice[i] = eyes[i].subImage.imageArrayIndex;
+        XrView eye{ XR_TYPE_VIEW };
+        eye.pose=eyes[i].pose;
+        eye.fov=eyes[i].fov;
+        for (int row=0; row<2; ++row)
+        {
+            const auto& quad = row ? bottom : top;
+            const auto& p = quad.pose.position;
+            const auto origin = XMVectorAdd(centre,XMVector3Rotate(XMVectorSet(p.x,p.y,p.z,0),facing));
+            const XrPosef pose = {{XMVectorGetX(facing),XMVectorGetY(facing),XMVectorGetZ(facing),XMVectorGetW(facing)},
+                                  {XMVectorGetX(origin),XMVectorGetY(origin),XMVectorGetZ(origin)}};
+            screen_overlay::FilmScreen screen;
+            if (!FilmScreenForEye(pose,quad.size,eye,w,h,screen) || screen.count!=4) return false;
+            strips[i][row].top=row*.5f;
+            for (int k=0; k<4; ++k)
+            {
+                // D3D9 fan to D3D11 strip, undo the half-pixel offset.
+                const auto& v = screen.points[k<2 ? k : 5-k];
+                auto& out = strips[i][row].clip[k];
+                out[3]=1.f/v.rhw;
+                out[0]=(2.f*(v.x+.5f)/w-1.f)*out[3];
+                out[1]=(1.f-2.f*(v.y+.5f)/h)*out[3];
+                out[2]=.5f*out[3];
+            }
+        }
+    }
+    return g_frontHud.Draw(g_d3d11,g_d3d11Context,s.chain.images[s.index].texture,
+                           static_cast<DXGI_FORMAT>(g_swapchainFormat),port,slice,strips);
+}
+
 void EndFrame()
 {
     if (!g_frameBegun)
@@ -1986,6 +2122,7 @@ void EndFrame()
     XrCompositionLayerQuad       hudLow = { XR_TYPE_COMPOSITION_LAYER_QUAD };
     const XrCompositionLayerBaseHeader* layers[3] = { nullptr, nullptr, nullptr };
     uint32_t layerCount = 0;
+    bool hudFenced = true;
 
     // A cut can land between the two retail frames. In that case use
     // the one valid shot for both eyes for this display interval only.
@@ -2051,7 +2188,7 @@ void EndFrame()
         for (int eye = 0; eye < 2; ++eye)
         {
             // Pose/FOV are exactly the ones the eye was rendered with.
-            projectionViews[eye].pose                            = g_views[eye].pose;
+            projectionViews[eye].pose = pairedFilm ? FilmView(eye).pose : g_views[eye].pose;
             float rendered[3];
             if (!pairedFilm && stereo::RenderEyePosition(eye, rendered))
                 projectionViews[eye].pose.position = {rendered[0], rendered[1], rendered[2]};
@@ -2076,10 +2213,15 @@ void EndFrame()
         // the right wrist (the palm side of the forearm, read with the hand turned up).
         const Config& config = GetConfig();
         const bool wrist = config.hudPosition == 1 && g_aimSpaces[1] != XR_NULL_HANDLE;
-        if (!pairedFilm && g_hudReady && GetTickCount() - g_hudTick < 300 && g_hudSwapchain.handle != XR_NULL_HANDLE &&
-            (wrist || g_viewSpace != XR_NULL_HANDLE))
+        // Upload precedes acquisition of the first eye. A transient fallback
+        // to separate eyes must not disable the panel on future joined pairs.
+        const bool direct = g_steamVR && g_frontHud.direct && !wrist && joined;
+        if (!pairedFilm && g_hudReady && GetTickCount() - g_hudTick < 300 &&
+            (direct || (!g_frontHud.direct && g_hudSwapchain.handle != XR_NULL_HANDLE && (wrist || g_viewSpace != XR_NULL_HANDLE))))
         {
-            const float aspect = static_cast<float>(g_hudSwapchain.height) / static_cast<float>(g_hudSwapchain.width);
+            const int hudWidth = direct ? g_frontHud.width : g_hudSwapchain.width;
+            const int hudHeight = direct ? g_frontHud.height : g_hudSwapchain.height;
+            const float aspect = static_cast<float>(hudHeight) / static_cast<float>(hudWidth);
             // User, Dec 18: never outside the headset's view. The front panel spans 72% of the
             // field both eyes share (from this frame's view FOVs) at HudDistance; the HUD's
             // own size is set by how much of the game screen it shows (hud_panel, HUD SIZE).
@@ -2102,7 +2244,7 @@ void EndFrame()
             hud.eyeVisibility             = XR_EYE_VISIBILITY_BOTH;
             hud.subImage.swapchain        = g_hudSwapchain.handle;
             hud.subImage.imageRect.offset = { 0, 0 };
-            hud.subImage.imageRect.extent = { g_hudSwapchain.width, g_hudSwapchain.height };
+            hud.subImage.imageRect.extent = { hudWidth, hudHeight };
             hud.subImage.imageArrayIndex  = 0;
             hud.size                      = { width, width * aspect };
             if (wrist)
@@ -2124,22 +2266,37 @@ void EndFrame()
                 // v0.1.12 (user): objective text stays; the bottom row comes back up 1.5 ft (at 6 ft).
                 const float drop = (std::max)(0.f, (std::min)(wanted, room)), topDrop = 0.3f * drop;
                 const float lowDrop = (std::max)(0.f, drop - 0.4572f * d / 1.8288f);
-                const int32_t halfRows = static_cast<int32_t>(g_hudSwapchain.height / 2);
+                const int32_t halfRows = hudHeight / 2;
                 hudLow = hud;
-                hud.subImage.imageRect.extent    = { g_hudSwapchain.width, halfRows };
+                hud.subImage.imageRect.extent    = { hudWidth, halfRows };
                 hud.size                         = { width, 0.5f * h };
                 hud.space = g_viewSpace;
                 hud.pose.orientation = { 0.f, 0.f, 0.f, 1.f };
                 hud.pose.position    = { 0.f, 0.25f * h - topDrop, -d };
                 hudLow.subImage.imageRect.offset = { 0, halfRows };
-                hudLow.subImage.imageRect.extent = { g_hudSwapchain.width, static_cast<int32_t>(g_hudSwapchain.height) - halfRows };
+                hudLow.subImage.imageRect.extent = { hudWidth, hudHeight - halfRows };
                 hudLow.size                      = { width, 0.5f * h };
                 hudLow.space = g_viewSpace;
                 hudLow.pose.orientation = { 0.f, 0.f, 0.f, 1.f };
                 hudLow.pose.position    = { 0.f, -0.25f * h - lowDrop, -d };
-                layers[layerCount++] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&hudLow);
+                if (direct)
+                {
+                    const bool drawn = DrawFrontHud(projectionViews,hud,hudLow);
+                    hudFenced = !drawn || gpu_capture::FenceHudDraw();
+                    if (!drawn || !hudFenced)
+                    {
+                        g_frontHud.disabled = true;
+                        g_hudReady = false;
+                        VR_LOG_WARN("SteamVR HUD: %s failed. Returning to overlays on the next update.",
+                                    !drawn ? "drawing both eyes" : "GPU completion signal");
+                    }
+                    else if (g_frontHud.draws == 1 || g_resumePending)
+                        VR_LOG_INFO("SteamVR HUD: front panel drawn inside both eyes at %.2f m, %dx%d per eye.",
+                                    d,g_stereoImage.eyeWidth,g_stereoImage.eyeHeight);
+                }
+                else layers[layerCount++] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&hudLow);
             }
-            layers[layerCount++] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&hud);
+            if (!direct) layers[layerCount++] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&hud);
         }
     }
 
@@ -2168,7 +2325,7 @@ void EndFrame()
         ++g_finishWaits;
     }
 
-    if (!ReleaseStereoImage() || (joined && !finishedEyes))
+    if (!ReleaseStereoImage() || (joined && (!finishedEyes || !hudFenced)))
     {
         static bool warned = false;
         if (!warned) VR_LOG_WARN("SteamVR stereo: skipped a late or unreleased image to keep the eyes together.");
@@ -2181,15 +2338,24 @@ void EndFrame()
     g_frameBegun = false;
     if (layerCount && !g_menuMode)
     {
-        const double parts[] = { g_paceWaitMs, drawn - g_paceBegun, finished - drawn, NowMs() - finished };
+        const double submitted = NowMs();
+        const double parts[] = { g_paceWaitMs, drawn - g_paceBegun, finished - drawn, submitted - finished };
+        const auto lastDisplay = g_pacing.lastDisplay;
         pacing::Part slowest;
         const unsigned skipped = g_pacing.Frame(parts, g_frameState.predictedDisplayTime, g_frameState.predictedDisplayPeriod, slowest);
         if (skipped && g_hitchesLogged < 150)
         {
             ++g_hitchesLogged;
-            VR_LOG_INFO("Hitch: %u headset frame(s) missed, mostly %s | wait %.1f, both eyes %.1f, pictures %.1f, hand-over %.1f ms.",
-                        skipped, pacing::kPartNames[slowest], parts[0], parts[1], parts[2], parts[3]);
+            if (g_steamVR && g_lastSteamSubmitMs)
+                VR_LOG_INFO("SteamVR hitch: %u missed, %.1f ms between submissions, %.1f ms between predicted displays, "
+                            "%llu empty frames in between | wait %.1f, both eyes %.1f, pictures %.1f, hand-over %.1f ms.",
+                            skipped, submitted-g_lastSteamSubmitMs, (g_frameState.predictedDisplayTime-lastDisplay)*1.e-6,
+                            g_framesEmpty-g_lastSteamEmpty, parts[0], parts[1], parts[2], parts[3]);
+            else
+                VR_LOG_INFO("Hitch: %u headset frame(s) missed, mostly %s | wait %.1f, both eyes %.1f, pictures %.1f, hand-over %.1f ms.",
+                            skipped, pacing::kPartNames[slowest], parts[0], parts[1], parts[2], parts[3]);
         }
+        if (g_steamVR) { g_lastSteamSubmitMs = submitted; g_lastSteamEmpty = g_framesEmpty; }
     }
 
     if (XR_FAILED(result))
@@ -2207,11 +2373,13 @@ void EndFrame()
     {
         if (joined && layer.viewCount == 2)
         {
-            static bool logged = false;
-            if (!logged || g_resumePending)
-                VR_LOG_INFO("SteamVR stereo: both eyes in one %dx%d image, one release per pair.",
-                            g_stereoImage.chain.width, g_stereoImage.chain.height);
-            logged = true;
+            auto& s = g_stereoImage;
+            if (!s.logged || g_resumePending)
+                VR_LOG_INFO("SteamVR stereo: both eyes in one %dx%d image, one release per pair. %dx%d per eye, %s.",
+                            s.chain.width, s.chain.height, s.eyeWidth, s.eyeHeight,
+                            s.packing==gpu_capture::Packing::Array ? "two array layers" :
+                            s.packing==gpu_capture::Packing::OverUnder ? "top and bottom" : "side by side");
+            s.logged = true;
         }
         if (pairedFilm && layer.viewCount == 2)
         {
@@ -2237,8 +2405,8 @@ void EndFrame()
                             g_menuSwapchain.width, g_menuSwapchain.height);
             else
                 VR_LOG_INFO("OpenXR: first stereo frame submitted to the headset (%dx%d per eye).",
-                            joined ? g_stereoImage.chain.width / 2 : g_swapchains[0].width,
-                            joined ? g_stereoImage.chain.height : g_swapchains[0].height);
+                            joined ? g_stereoImage.eyeWidth : g_swapchains[0].width,
+                            joined ? g_stereoImage.eyeHeight : g_swapchains[0].height);
         }
     }
     else
@@ -2250,12 +2418,15 @@ void EndFrame()
 void OnDeviceReset()
 {
     gpu_capture::Reset();   // before the back buffers it reads are released
+    if (g_frontHud.direct) g_hudReady = false;
+    g_frontHud = {};
     if (g_stereoImage.held)
     {
         ReleaseStereoImage();
         g_eyeCaptured[0] = g_eyeCaptured[1] = false;
     }
     g_stereoImage.disabled = false;
+    g_stereoImage.logged = false;
     screen_overlay::OnDeviceReset();
     g_filmUnavailable = false;
     g_gpuCaptureOk = true;

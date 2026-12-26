@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.21)
 
-project(A51VRMod VERSION 0.9.18 LANGUAGES C CXX)
+project(A51VRMod VERSION 0.9.20 LANGUAGES C CXX)
 
 # ---------------------------------------------------------------------------
 # Sanity checks: the game (A51.exe) is a 32-bit process, so the proxy

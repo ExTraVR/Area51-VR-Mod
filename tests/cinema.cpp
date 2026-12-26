@@ -30,7 +30,7 @@ bool g_impactReady=true;
 
 static bool scene,boss,save,offered,rescuePrompt,control,film,grayReady;
 static bool playerView,edgarLine;
-static bool steam,elevator;
+static bool steam,elevator,mcrip;
 static const vr::script::Scene* shot;
 static bool uncertain,changedOnCommit;
 static unsigned shotStops;
@@ -99,7 +99,8 @@ bool RescueAvailable(bool& expired){
 }
 int SkipCinemas(bool rescue){++skips; if(rescue)++rescues; return 1;}
 bool PlayingCinemaName(char* out,unsigned,int* markers,float* seconds){
-    strcpy_s(out,72,boss ? "SEQ_BLUSL1_CRISPYMUTATE" : elevator ? "SEQ_BLUSL0_ELEVATOR" : "other");
+    strcpy_s(out,72,boss ? "SEQ_BLUSL1_CRISPYMUTATE" : elevator ? "SEQ_BLUSL0_ELEVATOR" :
+                    mcrip ? "SEQ_BLUSL1_MCRIP" : "other");
     *markers=0; *seconds=14; return true;
 }
 }
@@ -406,6 +407,15 @@ int main(int argc,char** argv)
     scene=false; tick(false); assert(!hooks::g_elevatorFilm && !hooks::g_lockWorldOn);
     steam=elevator=false;
     std::puts("PASS: the catwalk filter only runs in the SteamVR elevator and resets on exit.");
+    scene=mcrip=true;
+    tick(false); assert(!hooks::g_mcripFilm && !hooks::g_lockWorldOn);
+    steam=true;
+    tick(false); assert(hooks::g_mcripFilm && !hooks::g_elevatorFilm && hooks::g_lockWorldOn==hooks::kLockFilm);
+    hooks::g_pairClock.carried=.01f;
+    scene=mcrip=false;
+    tick(false); assert(!hooks::g_mcripFilm && !hooks::g_lockWorldOn && !hooks::g_pairClock.carried);
+    steam=false;
+    std::puts("PASS: MCRIP camera timing only on SteamVR, no catwalk logic, no time carried into play.");
     assert(tick(true).primary[1]);
     scene=boss=true;
     assert(!tick(true).primary[1] && offered && !skips);

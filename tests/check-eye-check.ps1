@@ -9,7 +9,7 @@ try {
     $oldPath = $env:DXVK_LOG_PATH
     try {
         $env:DXVK_LOG_PATH = 'none'
-        & .\build\eye_check_test.exe '..\Area 51 Game\AREA-51\d3d9_dxvk.dll' 'build\eye_check_obj'
+        & .\build\eye_check_test.exe (Resolve-Path -LiteralPath '..\Area 51 Game\AREA-51\d3d9_dxvk.dll').Path 'build\eye_check_obj'
     } finally { $env:DXVK_LOG_PATH = $oldPath }
     if ($LASTEXITCODE) { throw "Eye check test failed with $LASTEXITCODE" }
 }
