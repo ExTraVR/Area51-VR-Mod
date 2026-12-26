@@ -2,6 +2,8 @@
 
 Play the PC version of **Area 51** (2005) in VR, with motion controllers. Made by ExTra.
 
+**[Watch the trailer on YouTube](https://www.youtube.com/watch?v=9WvdMrBPgtg)**
+
 Made for the single-player campaign. Multiplayer is not supported and has not been tested.
 
 This is a fan-made mod. It contains no game files, so you need your own copy of the game.
