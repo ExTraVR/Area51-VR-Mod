@@ -152,6 +152,10 @@ The game is a 32-bit program, so the mod must be too. The preset takes care of t
 
 Many tests read an installed copy of the game from `..\Area 51 Game\AREA-51`. Two of them also need original level files, which are not included.
 
+## Support the mod
+
+The mod is free and always will be. If you enjoy it and want to support my work, you can [buy me a coffee](https://buymeacoffee.com/ExTra_VR). Donations are optional and don't unlock anything.
+
 ## Credits
 
 - [DXVK](https://github.com/doitsujin/dxvk) by Philip Rebohle, Joshua Ashton and others (zlib)
